@@ -285,9 +285,14 @@ impl Session {
     /// Restrict Editing refuses outright. `None` when it can run (or doesn't exist).
     pub fn why_disabled(&self, id: &str) -> Option<&'static str> {
         let spec = self.registry.get(id)?;
+        self.why_disabled_spec(spec)
+    }
+
+    /// Like [`Session::why_disabled`], avoiding a registry lookup when the caller already has `spec`.
+    pub fn why_disabled_spec(&self, spec: &crate::CommandSpec) -> Option<&'static str> {
         (spec.enabled)(self)
-            .or_else(|| crate::cmd::md_source::refusal(self, id, spec.mutates))
-            .or_else(|| if spec.mutates { crate::cmd::protect::greyed_out(self, id, || self.protect_facts()) } else { None })
+            .or_else(|| crate::cmd::md_source::refusal(self, spec.id, spec.mutates))
+            .or_else(|| if spec.mutates { crate::cmd::protect::greyed_out(self, spec.id, || self.protect_facts()) } else { None })
     }
 
     /// Put the revision back to `rev` after a command that changed nothing or failed. What the
@@ -323,15 +328,16 @@ impl Session {
 
     /// [`crate::cmd::protect::Facts`] for the document as it is now, cached per revision.
     fn protect_facts(&self) -> crate::cmd::protect::Facts {
-        let key = (self.document_id, self.rev, self.author.clone());
         let mut cache = self.protect_facts.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some((k, f)) = cache.as_ref()
-            && *k == key
+        if let Some(((doc_id, rev, author), f)) = cache.as_ref()
+            && *doc_id == self.document_id
+            && *rev == self.rev
+            && *author == self.author
         {
             return *f;
         }
         let f = crate::cmd::protect::Facts::of(self);
-        *cache = Some((key, f));
+        *cache = Some(((self.document_id, self.rev, self.author.clone()), f));
         f
     }
 }

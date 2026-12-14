@@ -14,7 +14,7 @@ use wordcraft_doc::props::Rgb;
 use wordcraft_fonts::FontDb;
 use wordcraft_layout::Page;
 use wordcraft_layout::display::Paint;
-use wordcraft_layout::display::{DisplayOptions, Draw, Stroke, page_layers};
+use wordcraft_layout::display::{DisplayOptions, Draw, Stroke, page_background_layers_at, page_layers, page_layers_in_y};
 
 mod media;
 
@@ -25,6 +25,7 @@ use media::{draw_page_picture, draw_vector, lock, pixmap_for, premul_pixmap, vec
 
 mod color_glyph;
 pub mod icon_lib;
+mod page_cache;
 
 /// Worker threads for rasterising (0 on the web, where there are no threads).
 pub fn default_threads() -> u16 {
@@ -328,14 +329,60 @@ fn render_region_capped(doc: &Document, page: &Page, w: u32, h: u32, view: Affin
     // Over the cap the whole picture is drawn smaller, not cropped.
     let view = if (cw, ch) == (w, h) { view } else { Affine::scale_non_uniform(cw as f64 / w as f64, ch as f64 / h as f64) * view };
     let (w16, h16) = (cw as u16, ch as u16);
+    let outlines = std::cell::RefCell::new(page_cache::GlyphOutlines::default());
+    let pixels = match page_cache::plan(doc, page, (w16, h16), view, opts) {
+        page_cache::RenderPlan::Hit(pixels) => pixels,
+        page_cache::RenderPlan::Strip { key, base_gen, stamps, py0, py1 } => {
+            let [_, _, _, d, _, ty] = view.as_coeffs();
+            let strip_h = py1 - py0;
+            let strip_view = Affine::translate((0.0, -f64::from(py0))) * view;
+            let band_y0 = ((f64::from(py0) - ty) / d) as f32;
+            let band_y1 = ((f64::from(py1) - ty) / d) as f32;
+            let layers = page_layers_in_y(doc, page, &opts.display, band_y0, band_y1);
+            let strip = raster_layers_lcd(doc, page, ((w16, strip_h), strip_view), opts, &layers, f64::from(py0), &outlines);
+            match page_cache::apply_strip(&key, base_gen, stamps, py0, py1, &strip) {
+                Ok(pixels) => pixels,
+                Err(stamps) => {
+                    let layers = page_layers(doc, page, &opts.display);
+                    let pixels = raster_layers_lcd(doc, page, ((w16, h16), view), opts, &layers, 0.0, &outlines);
+                    page_cache::store_full(key, stamps, pixels.clone());
+                    pixels
+                }
+            }
+        }
+        page_cache::RenderPlan::Full { key, stamps } => {
+            let layers = page_layers(doc, page, &opts.display);
+            let pixels = raster_layers_lcd(doc, page, ((w16, h16), view), opts, &layers, 0.0, &outlines);
+            page_cache::store_full(key, stamps, pixels.clone());
+            pixels
+        }
+        page_cache::RenderPlan::Uncached => {
+            let layers = page_layers(doc, page, &opts.display);
+            raster_layers_lcd(doc, page, ((w16, h16), view), opts, &layers, 0.0, &outlines)
+        }
+    };
+    Rendered { width: u32::from(w16), height: u32::from(h16), pixels }
+}
+
+/// Rasterise prebuilt `layers` in 1 greyscale pass or 3 subpixel-shifted passes when `opts.lcd`
+/// is active and text was drawn.
+fn raster_layers_lcd(
+    doc: &Document,
+    page: &Page,
+    (size, view): ((u16, u16), Affine),
+    opts: &RenderOptions,
+    layers: &[(f32, Vec<Draw>); 2],
+    y_offset: f64,
+    outlines: &std::cell::RefCell<page_cache::GlyphOutlines>,
+) -> Vec<u8> {
     let drew_text = std::cell::Cell::new(false);
-    let mut pixels = raster_page(doc, page, (w16, h16), view, opts, Pass { shift: 0.0, drew_text: &drew_text });
+    let mut pixels = raster_layers(doc, page, (size, view), opts, layers, Pass { shift: 0.0, y_offset, drew_text: &drew_text, outlines });
     // Subpixel text: the page twice more, its text a third of a pixel to each side, for the
     // channels whose stripes sit there. A page without text is the same all three times.
     if let Some(order) = opts.lcd
         && drew_text.get()
     {
-        let side = |shift: f64| raster_page(doc, page, (w16, h16), view, opts, Pass { shift, drew_text: &drew_text });
+        let side = |shift: f64| raster_layers(doc, page, (size, view), opts, layers, Pass { shift, y_offset, drew_text: &drew_text, outlines });
         let (text_right, text_left) = (side(LCD_SHIFT), side(-LCD_SHIFT));
         let (red, blue) = match order {
             LcdOrder::Rgb => (&text_right, &text_left),
@@ -343,7 +390,7 @@ fn render_region_capped(doc: &Document, page: &Page, w: u32, h: u32, view: Affin
         };
         take_lcd_channels(&mut pixels, red, blue);
     }
-    Rendered { width: w16 as u32, height: h16 as u32, pixels }
+    pixels
 }
 
 /// How far, in device pixels, the middle of a pixel's first or last colour stripe is from the
@@ -356,8 +403,13 @@ struct Pass<'a> {
     /// How far to the right text is drawn from its place, in device pixels (see
     /// [`RenderOptions::lcd`]). Nothing else moves.
     shift: f64,
+    /// Vertical pixel origin of a strip render in page-raster coordinates (`0.0` for full renders),
+    /// kept so half-pixel baseline snapping ties round identically to full-page renders.
+    y_offset: f64,
     /// Set once the pass has drawn text that `shift` moves.
     drew_text: &'a std::cell::Cell<bool>,
+    /// Per-render glyph outline cache shared across passes.
+    outlines: &'a std::cell::RefCell<page_cache::GlyphOutlines>,
 }
 
 /// The red of `pixels` from `red` and its blue from `blue`, two rasters of the same size
@@ -371,8 +423,15 @@ fn take_lcd_channels(pixels: &mut [u8], red: &[u8], blue: &[u8]) {
     }
 }
 
-/// Rasterise a page into `size` pixels (premultiplied RGBA8) with `view` (page points → pixels).
-fn raster_page(doc: &Document, page: &Page, size: (u16, u16), view: Affine, opts: &RenderOptions, pass: Pass) -> Vec<u8> {
+/// Rasterise prebuilt `layers` into `size` pixels (premultiplied RGBA8) with `view` (page points → pixels).
+fn raster_layers(
+    doc: &Document,
+    page: &Page,
+    (size, view): ((u16, u16), Affine),
+    opts: &RenderOptions,
+    layers: &[(f32, Vec<Draw>); 2],
+    pass: Pass<'_>,
+) -> Vec<u8> {
     let (w16, h16) = size;
     let mut ctx = context_pool::CONTEXTS.take(w16, h16);
     ctx.set_transform(Affine::IDENTITY);
@@ -386,12 +445,12 @@ fn raster_page(doc: &Document, page: &Page, size: (u16, u16), view: Affine, opts
         draw_watermark(&mut ctx, view, page, wm, opts);
     }
     // A dimmed layer is drawn whole, then faded once, so its overlaps don't darken.
-    for (alpha, items) in page_layers(doc, page, &opts.display) {
-        let faded = alpha < 1.0 && !items.is_empty();
+    for (alpha, items) in layers {
+        let faded = *alpha < 1.0 && !items.is_empty();
         if faded {
-            ctx.push_opacity_layer(alpha);
+            ctx.push_opacity_layer(*alpha);
         }
-        for it in &items {
+        for it in items {
             draw(&mut ctx, doc, it, view, &visible, opts, pass);
         }
         if faded {
@@ -418,7 +477,7 @@ pub fn background_at(doc: &Document, page: &Page, opts: &RenderOptions, x: f32, 
         return paper;
     }
     let mut bg = [paper.0 as f32, paper.1 as f32, paper.2 as f32];
-    for (alpha, items) in page_layers(doc, page, &opts.display) {
+    for (alpha, items) in page_background_layers_at(doc, page, &opts.display, x, y) {
         // A faded layer: its own colour there, blended in at its opacity.
         let mut layer = bg;
         blend_backgrounds(&items, wordcraft_geom::Point::new(x, y), opts, &mut layer, 0);
@@ -896,7 +955,7 @@ fn draw_glyphs(ctx: &mut RenderContext, fr: &Frame, it: &Draw) {
             continue;
         }
         let pen = view * kurbo::Point::new(gx, gy);
-        let hinted = hint_ppem.and_then(|p| db.hinted_outline(face, *gid, p));
+        let hinted = hint_ppem.and_then(|p| fr.pass.outlines.borrow_mut().hinted_outline(db, face, *gid, p));
         let hinted_now = hinted.is_some();
         let (o, at) = if let Some(o) = hinted {
             if outline_stroke > 0.0 && !hinted_stroke {
@@ -904,7 +963,8 @@ fn draw_glyphs(ctx: &mut RenderContext, fr: &Frame, it: &Draw) {
                 hinted_stroke = true;
             }
             // The baseline on a whole pixel, as the hinting assumes.
-            (o, Affine::translate((pen.x, pen.y.round())) * skew)
+            let snapped_y = (pen.y + fr.pass.y_offset).round() - fr.pass.y_offset;
+            (o, Affine::translate((pen.x, snapped_y)) * skew)
         } else {
             if outline_stroke > 0.0 && hinted_stroke {
                 ctx.set_stroke(kurbo::Stroke::new(outline_stroke).with_join(kurbo::Join::Miter));
@@ -912,8 +972,8 @@ fn draw_glyphs(ctx: &mut RenderContext, fr: &Frame, it: &Draw) {
             }
             let at = view * Affine::translate((gx, gy)) * skew * Affine::scale(k);
             // The same baseline for text drawn from the font's own outlines.
-            let lift = if snap && pen.y.is_finite() { pen.y.round() - pen.y } else { 0.0 };
-            (db.outline(face, *gid), Affine::translate((0.0, lift)) * at)
+            let lift = if snap && pen.y.is_finite() { (pen.y + fr.pass.y_offset).round() - fr.pass.y_offset - pen.y } else { 0.0 };
+            (fr.pass.outlines.borrow_mut().outline(db, face, *gid), Affine::translate((0.0, lift)) * at)
         };
         if o.elements().is_empty() {
             continue;
@@ -924,11 +984,16 @@ fn draw_glyphs(ctx: &mut RenderContext, fr: &Frame, it: &Draw) {
         // The darkened outline is the glyph: synthetic bold strokes it too. Stroking the font's own
         // outline there would cover the widening (the stroke reaches further than it does) and
         // leave such text as light as without darkening.
-        let wide = (darken_px > 0.0).then(|| widened(&o, darken_px / widen_unit(hinted_now, k * px_per_pt, sx)));
-        let shape = wide.as_ref().unwrap_or(&o);
-        ctx.fill_path(shape);
+        let shape = if darken_px > 0.0 {
+            let delta = darken_px / widen_unit(hinted_now, k * px_per_pt, sx);
+            let hint_key = if hinted_now { hint_ppem.map_or(0, f32::to_bits) } else { 0 };
+            fr.pass.outlines.borrow_mut().widened_outline(face.id(), *gid, hint_key, delta, &o)
+        } else {
+            o
+        };
+        ctx.fill_path(&shape);
         if outline_stroke > 0.0 {
-            ctx.stroke_path(shape);
+            ctx.stroke_path(&shape);
         }
     }
 }
@@ -1036,7 +1101,7 @@ fn draw_mark(ctx: &mut RenderContext, fr: &Frame, it: &Draw) {
         face
     };
     let gid = face.glyph_for(*ch);
-    let o = FontDb::global().outline(&face, gid);
+    let o = fr.pass.outlines.borrow_mut().outline(FontDb::global(), &face, gid);
     let k = *size as f64 / face.upem.max(1.0);
     // Synthetic italic and bold as for text (see `draw_glyphs`).
     let skew = if synth_italic { Affine::new([1.0, 0.0, -0.21, 1.0, 0.0, 0.0]) } else { Affine::IDENTITY };
@@ -1511,8 +1576,9 @@ pub fn render_items(doc: &Document, items: &[Draw], area: wordcraft_geom::Rect, 
     let visible = view.inverse().transform_rect_bbox(kurbo::Rect::new(0.0, 0.0, w16 as f64, h16 as f64)).inflate(40.0, 40.0);
     // One pass, text in its place: an area raster (a preview, a dragged object) is greyscale.
     let drew_text = std::cell::Cell::new(false);
+    let outlines = std::cell::RefCell::new(page_cache::GlyphOutlines::default());
     for it in items {
-        draw(&mut ctx, doc, it, view, &visible, opts, Pass { shift: 0.0, drew_text: &drew_text });
+        draw(&mut ctx, doc, it, view, &visible, opts, Pass { shift: 0.0, y_offset: 0.0, drew_text: &drew_text, outlines: &outlines });
     }
     ctx.flush();
     let mut pixels = vec![0u8; w16 as usize * h16 as usize * 4];

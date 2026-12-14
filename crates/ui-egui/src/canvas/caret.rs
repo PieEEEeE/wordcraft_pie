@@ -160,7 +160,7 @@ pub(crate) fn paint_caret(app: &mut WordApp, ui: &mut Ui, pass: &ToolPass, body:
     let on = ((since_ms / 530.0) as u64).is_multiple_of(2);
     let dim_body = dims_body(app, &doc);
     let frame_nr = ctx.cumulative_frame_nr();
-    let keys = !pass.editor_input.is_empty();
+    let keys = !pass.editor_input.is_empty() || app.canvas.key_input_frame == Some(frame_nr);
     // PLAN: assumed `ToolPass::press.phase` readable here (`PressPhase::Idle` when no button is involved).
     let pointer = !matches!(pass.press.phase, craft::behavior::press::PressPhase::Idle);
     // The view this pass shows: the page view reports its view on every pass, changed or not, so the glide compares

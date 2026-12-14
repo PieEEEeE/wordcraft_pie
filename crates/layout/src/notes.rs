@@ -27,6 +27,10 @@ pub(crate) fn note_info(doc: &Document, hide_deleted: HideDeleted, pages: &HashM
     // and `para_notes` doesn't place its note either.
     let mut cur: Option<(usize, Vec<bool>)> = None;
     doc.objects_in_reading_order_by_block(&mut |block, p, k| {
+        let Some(obj) = p.objects.get(k) else { return true };
+        if !matches!(obj, InlineObject::NoteRef { .. } | InlineObject::Shape { story: Some(_), .. } | InlineObject::Group { .. }) {
+            return true;
+        }
         let key = p as *const Paragraph as usize;
         if cur.as_ref().is_none_or(|(at, _)| *at != key) {
             let gone = left_out_objects(doc, p, None, true, hide_deleted);
@@ -35,7 +39,7 @@ pub(crate) fn note_info(doc: &Document, hide_deleted: HideDeleted, pages: &HashM
         if cur.as_ref().is_some_and(|(_, gone)| gone.get(k).copied().unwrap_or(false)) {
             return false;
         }
-        if let Some(InlineObject::NoteRef { kind, id, .. }) = p.objects.get(k) {
+        if let InlineObject::NoteRef { kind, id, .. } = obj {
             while sections.get(si).is_some_and(|(end, _)| block > *end) && si + 1 < sections.len() {
                 si += 1;
             }

@@ -27,6 +27,8 @@ pub(super) struct LineRender<'a, 'authors, 'author_doc> {
     pub authors: &'authors Authors<'author_doc>,
     pub alpha: f32,
     pub down: bool,
+    /// Optional vertical cull band `(y0, y1)` in page points (already padded for overhang).
+    pub y_band: Option<(f32, f32)>,
 }
 
 struct LineContext<'a, 'authors, 'author_doc> {
@@ -58,7 +60,7 @@ impl LineContext<'_, '_, '_> {
 }
 
 pub(super) fn lines(input: LineRender<'_, '_, '_>, out: &mut Vec<Draw>) {
-    let LineRender { doc, story, path, pl, range, origin: (x, y), opts, authors, alpha, down } = input;
+    let LineRender { doc, story, path, pl, range, origin: (x, y), opts, authors, alpha, down, y_band } = input;
     let (l0, l1) = (range.start, range.end);
     let Some(first) = pl.lines.get(l0) else { return };
     let para = doc.para(story, path);
@@ -70,8 +72,13 @@ pub(super) fn lines(input: LineRender<'_, '_, '_>, out: &mut Vec<Draw>) {
     for li in l0..l1 {
         let Some(line) = pl.lines.get(li) else { continue };
         let top = y + (line.top - first.top);
-        let base = top + (line.baseline - line.top);
         let bottom = top + line.height;
+        if let Some((y0, y1)) = y_band
+            && (bottom < y0 || top > y1)
+        {
+            continue;
+        }
+        let base = top + (line.baseline - line.top);
         let ctx = LineContext { doc, story, path, pl, para, line, li, x, top, base, bottom, opts, authors, alpha, down, auto };
         comment_backgrounds(&ctx, out);
         character_backgrounds(&ctx, out);
@@ -83,6 +90,53 @@ pub(super) fn lines(input: LineRender<'_, '_, '_>, out: &mut Vec<Draw>) {
         enclosures(&ctx, out);
         draw_rubies(&ctx, out);
         formatting_marks(&ctx, out);
+    }
+}
+
+/// Background-contributing draws (`Draw::Fill`, filled `Draw::Shape`, `Draw::Clip`, `Draw::Figure`)
+/// for upright lines at page coordinate `point_y`, skipping glyph runs and marks on plain text.
+pub(super) fn lines_background_at(input: LineRender<'_, '_, '_>, point_y: f32, out: &mut Vec<Draw>) {
+    let LineRender { doc, story, path, pl, range, origin: (x, y), opts, authors, alpha, down, .. } = input;
+    let (l0, l1) = (range.start, range.end);
+    let Some(first) = pl.lines.get(l0) else { return };
+    let para = doc.para(story, path);
+    let has_objects = para.is_some_and(|p| !p.objects.is_empty());
+    let has_comments = opts.markup
+        && opts.revisions.comments
+        && para.is_some_and(|p| p.objects.iter().any(|o| matches!(o, InlineObject::CommentStart { .. } | InlineObject::CommentEnd { .. })));
+    let has_fills = pl.styles.iter().any(|s| s.rc.highlight.is_some() || s.rc.shading.is_some());
+    let has_emphasis = pl.styles.iter().any(|s| s.rc.emphasis != wordcraft_doc::props::EmphasisMark::None);
+    if !has_objects && !has_comments && !has_fills && !has_emphasis {
+        return;
+    }
+    let auto = match story {
+        StoryRef::Part(id) => doc.parts.get(&id).and_then(|p| p.body.auto_color),
+        StoryRef::Body => None,
+    };
+    for li in l0..l1 {
+        let Some(line) = pl.lines.get(li) else { continue };
+        let top = y + (line.top - first.top);
+        let bottom = top + line.height;
+        let in_line = point_y >= top && point_y <= bottom;
+        if !in_line && !has_objects && !has_emphasis {
+            continue;
+        }
+        let base = top + (line.baseline - line.top);
+        let ctx = LineContext { doc, story, path, pl, para, line, li, x, top, base, bottom, opts, authors, alpha, down, auto };
+        if in_line {
+            if has_comments {
+                comment_backgrounds(&ctx, out);
+            }
+            if has_fills {
+                character_fills(&ctx, out);
+            }
+        }
+        if has_emphasis {
+            draw_glyph_runs(&ctx, out);
+        }
+        if has_objects {
+            inline_objects(&ctx, out);
+        }
     }
 }
 
@@ -431,12 +485,15 @@ fn word_spans(pl: &ParaLayout, line: &crate::para::Line, (k0, k1): (usize, usize
 
 fn comment_backgrounds(ctx: &LineContext<'_, '_, '_>, out: &mut Vec<Draw>) {
     let Some(para) = ctx.para.filter(|_| ctx.opts.markup && ctx.opts.revisions.comments) else { return };
+    if !para.objects.iter().any(|o| matches!(o, InlineObject::CommentStart { .. } | InlineObject::CommentEnd { .. })) {
+        return;
+    }
     let mut open: Option<usize> = None;
     let mut ranges = Vec::new();
-    for off in para.object_offsets() {
-        match para.object_at(off) {
-            Some(InlineObject::CommentStart { .. }) => open = open.or(Some(off)),
-            Some(InlineObject::CommentEnd { .. }) => ranges.push((open.take().unwrap_or(0), off)),
+    for (off, obj) in para.objects_with_offsets() {
+        match obj {
+            InlineObject::CommentStart { .. } => open = open.or(Some(off)),
+            InlineObject::CommentEnd { .. } => ranges.push((open.take().unwrap_or(0), off)),
             _ => {}
         }
     }
@@ -462,7 +519,12 @@ fn comment_backgrounds(ctx: &LineContext<'_, '_, '_>, out: &mut Vec<Draw>) {
 
 /// Paint highlights and shading before glyphs, grouping adjacent equal character borders.
 fn character_backgrounds(ctx: &LineContext<'_, '_, '_>, out: &mut Vec<Draw>) {
-    character_fills(ctx, out);
+    if ctx.pl.styles.iter().any(|s| s.rc.highlight.is_some() || s.rc.shading.is_some()) {
+        character_fills(ctx, out);
+    }
+    if !ctx.pl.styles.iter().any(|s| s.rc.border.is_some()) {
+        return;
+    }
     let mut open: Option<(Border, f32, f32)> = None;
     for k in ctx.line.c0..ctx.line.c1 {
         let (Some(cluster), Some(left), Some(right)) = (ctx.pl.clusters.get(k), ctx.line.cl_left(k), ctx.line.cl_right(k)) else { continue };

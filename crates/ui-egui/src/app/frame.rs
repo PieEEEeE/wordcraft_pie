@@ -195,8 +195,10 @@ impl WordApp {
                 ribbon::no_ribbon()
             }
         };
-        let screen_bar = out.regions.slots.iter().find(|(slot, _)| *slot == "screenBar").map(|(_, rect)| *rect);
-        crate::keytips::show(ui, self, &ribbon, screen_bar);
+        if !ui.ctx().will_discard() {
+            let screen_bar = out.regions.slots.iter().find(|(slot, _)| *slot == "screenBar").map(|(_, rect)| *rect);
+            crate::keytips::show(ui, self, &ribbon, screen_bar);
+        }
         out.regions
     }
 

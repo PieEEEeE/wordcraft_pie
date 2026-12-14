@@ -195,11 +195,12 @@ pub enum StatusCount {
     Words,
     Characters,
     CharactersNoSpaces,
+    ReadingTime,
 }
 
 impl StatusCount {
     /// In menu order.
-    pub const ALL: [StatusCount; 3] = [StatusCount::Words, StatusCount::Characters, StatusCount::CharactersNoSpaces];
+    pub const ALL: [StatusCount; 4] = [StatusCount::Words, StatusCount::Characters, StatusCount::CharactersNoSpaces, StatusCount::ReadingTime];
 
     /// The value used in `ui.json` and by the `ui.statusCount` command.
     pub fn code(self) -> &'static str {
@@ -207,6 +208,7 @@ impl StatusCount {
             StatusCount::Words => "words",
             StatusCount::Characters => "characters",
             StatusCount::CharactersNoSpaces => "charactersNoSpaces",
+            StatusCount::ReadingTime => "readingTime",
         }
     }
 
@@ -221,6 +223,7 @@ impl StatusCount {
             StatusCount::Words => "Words",
             StatusCount::Characters => "Characters (with spaces)",
             StatusCount::CharactersNoSpaces => "Characters (no spaces)",
+            StatusCount::ReadingTime => "Reading time",
         }
     }
 }
@@ -237,8 +240,8 @@ impl From<DisplayServer> for String {
     }
 }
 
-/// A code that is none of the three is an error, not the default, so a settings reader reports it
-/// (the legacy `ui.json` import lists it by its key) and the field reads as the default.
+/// A code that is none of the known counts is an error, not the default, so a settings reader
+/// reports it (the legacy `ui.json` import lists it by its key) and the field reads as the default.
 impl TryFrom<String> for StatusCount {
     type Error = String;
 
@@ -270,6 +273,7 @@ impl StatusCounts {
             StatusCount::Words => self.words,
             StatusCount::Characters => self.chars,
             StatusCount::CharactersNoSpaces => self.chars_no_spaces,
+            StatusCount::ReadingTime => wordcraft_engine::cmd::review::reading_time_minutes(self.words),
         }
     }
 }
@@ -280,6 +284,7 @@ pub fn count_in_unit(s: &str, unit: StatusCount) -> usize {
         StatusCount::Words => wordcraft_doc::count_words(s),
         StatusCount::Characters => wordcraft_doc::count_chars(s),
         StatusCount::CharactersNoSpaces => wordcraft_doc::count_chars_no_spaces(s),
+        StatusCount::ReadingTime => wordcraft_engine::cmd::review::reading_time_minutes(wordcraft_doc::count_words(s)),
     }
 }
 

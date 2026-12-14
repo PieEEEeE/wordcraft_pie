@@ -82,7 +82,8 @@ impl WordApp {
         self.info_editing = None;
         // Caches keyed by the revision alone: another document's revision can be the same number.
         self.status_counts = crate::window_ui::NOT_COUNTED;
-        self.chrome.status_words = None;
+        self.chrome.status_counts_doc = None;
+        self.chrome.block_counts = wordcraft_doc::BlockCountCache::default();
         self.previews.document_changed();
         // The Start screen's placeholder (#1129) goes once a document is open beside it.
         if let Some(placeholder) = self.no_document

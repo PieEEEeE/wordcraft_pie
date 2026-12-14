@@ -588,7 +588,9 @@ impl WordApp {
             || history_keeps_view
         {
             self.canvas.scroll_to_caret = false;
-        } else if !file_keeps_view && !["ui.", "view.", "document.", "format.state", "draw."].iter().any(|p| id.starts_with(p)) {
+        } else if (id == "view.typewriterScroll" && self.session.view.typewriter_scroll)
+            || (!file_keeps_view && !["ui.", "view.", "document.", "format.state", "draw."].iter().any(|p| id.starts_with(p)))
+        {
             self.canvas.scroll_to_caret = true;
         }
         // A command that changes nothing and only asks for its dialog (Font Dialog, Zoom, Page Setup…) opens it for a
@@ -877,12 +879,12 @@ impl WordApp {
                 json!({"animations": self.ui.animations.code(), "enabled": self.animations_on(), "system": self.system_animations()})
             }
             "ui.statusCount" => {
-                // `words` (the default), `characters` or `charactersNoSpaces`: what the status
-                // bar's live count shows; no value reads it (#2797).
+                // `words` (the default), `characters`, `charactersNoSpaces` or `readingTime`: what
+                // the status bar's live count shows; no value reads it (#2797).
                 if let Some(v) = s("value") {
                     match crate::StatusCount::from_code(v) {
                         Some(c) => self.ui.status_count = c,
-                        None => return Some(Err(format!("unknown status count {v:?}; use words, characters or charactersNoSpaces"))),
+                        None => return Some(Err(format!("unknown status count {v:?}; use words, characters, charactersNoSpaces or readingTime"))),
                     }
                 }
                 json!({"statusCount": self.ui.status_count.code()})

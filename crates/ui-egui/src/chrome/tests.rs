@@ -1543,4 +1543,33 @@ fn status_bar_version_tracks_layout_inputs_outside_rev_and_ignores_expired_messa
     assert_ne!(rb1, rb, "field_codes");
     app.session.prefs.marks.hidden = !app.session.prefs.marks.hidden;
     assert_ne!(app.ribbon_slot_version(), Some(rb1), "prefs.marks.hidden");
+    let rb2 = app.ribbon_slot_version().unwrap();
+    app.session.view.typewriter_scroll = !app.session.view.typewriter_scroll;
+    assert_ne!(app.ribbon_slot_version(), Some(rb2), "view.typewriter_scroll");
+}
+
+#[test]
+fn status_bar_reading_time_formats_document_and_selection() {
+    let mut app = new_app();
+    assert_eq!(app.cached_status_count(StatusCount::ReadingTime), 0);
+    assert_eq!(status_count_text(StatusCount::ReadingTime, 0, None), "0 min read");
+
+    app.run("text.insert", json!({"text": "Hello world from WordCraft"})).unwrap();
+    assert_eq!(app.cached_status_count(StatusCount::ReadingTime), 1);
+    assert_eq!(status_count_text(StatusCount::ReadingTime, 3, Some(1)), "1 of 3 min read");
+    assert!(app.run("ui.statusCount", json!({"value": "readingTime"})).is_ok());
+    assert_eq!(app.ui.status_count, StatusCount::ReadingTime);
+}
+
+#[test]
+fn ribbon_version_stays_stable_while_typing_on_non_text_tabs() {
+    let mut app = new_app();
+    app.ui.language = "en".into();
+    for tab in ["Insert", "Review", "View", "Developer", "Help"] {
+        app.ui.tab = tab.into();
+        app.run("text.insert", json!({"text": "a"})).unwrap();
+        let before = app.ribbon_slot_version().unwrap();
+        app.run("text.insert", json!({"text": "b"})).unwrap();
+        assert_eq!(app.ribbon_slot_version(), Some(before), "tab {tab} should not invalidate ribbon on plain typing");
+    }
 }

@@ -27,9 +27,11 @@ pub(crate) struct ChromeOpen {
     pub(crate) title_fit: Fit,
     /// How the status bar's controls fit the room the page leaves them.
     pub(crate) status_fit: Fit,
-    /// Cached word count `(document_id, count_key, words)` for [`StatusCount::Words`] so typing
-    /// avoids full-document text extraction and character scans.
-    pub(crate) status_words: Option<(u64, u64, usize)>,
+    /// Document id for which [`WordApp::status_counts`] was last computed.
+    pub(crate) status_counts_doc: Option<u64>,
+    /// Per-block word and character count cache keyed by `Arc<Block>` identity so typing only
+    /// recounts the edited paragraph instead of scanning the whole document.
+    pub(crate) block_counts: wordcraft_doc::BlockCountCache,
     /// Cached ribbon output for `keytips::show` when the ribbon slot replays via `MemoView`.
     pub(crate) last_ribbon: Option<craft::menu::RibbonOutput<String>>,
     /// True while a ribbon context menu is held open so `ribbon_slot_version` advances each frame
@@ -264,25 +266,8 @@ impl WordApp {
         wordcraft_engine::cmd::font::warns(font, &shown).then_some(shown)
     }
 
-    /// The count in `unit` for the status bar, computing only word count when `unit` is
-    /// [`StatusCount::Words`] and the full [`StatusCounts`] has not already been cached.
+    /// The count in `unit` for the status bar.
     pub fn cached_status_count(&mut self, unit: StatusCount) -> usize {
-        let key = self.session.rev().wrapping_mul(2) | u64::from(self.session.prefs.count_notes);
-        if self.status_counts.0 == key {
-            return self.status_counts.1.in_unit(unit);
-        }
-        if unit == StatusCount::Words {
-            let doc_id = self.session.document_id();
-            if let Some((cached_doc, cached_key, words)) = self.chrome.status_words
-                && cached_doc == doc_id
-                && cached_key == key
-            {
-                return words;
-            }
-            let words = self.session.word_count();
-            self.chrome.status_words = Some((doc_id, key, words));
-            return words;
-        }
         self.cached_status_counts().in_unit(unit)
     }
 
@@ -292,12 +277,11 @@ impl WordApp {
     pub fn cached_status_counts(&mut self) -> StatusCounts {
         // The count option changes the counts without a document change.
         let key = self.session.rev().wrapping_mul(2) | u64::from(self.session.prefs.count_notes);
-        if self.status_counts.0 != key {
-            let text = self.session.counted_text();
-            let words = self.session.word_count();
-            self.chrome.status_words = Some((self.session.document_id(), key, words));
-            self.status_counts =
-                (key, StatusCounts { words, chars: wordcraft_doc::count_chars(&text), chars_no_spaces: wordcraft_doc::count_chars_no_spaces(&text) });
+        let doc_id = self.session.document_id();
+        if self.status_counts.0 != key || self.chrome.status_counts_doc != Some(doc_id) {
+            let counts = self.session.text_counts_cached(&mut self.chrome.block_counts);
+            self.chrome.status_counts_doc = Some(doc_id);
+            self.status_counts = (key, StatusCounts { words: counts.words, chars: counts.chars, chars_no_spaces: counts.chars_no_spaces });
         }
         self.status_counts.1
     }
@@ -360,35 +344,9 @@ impl WordApp {
         self.has_document().hash(&mut h);
         self.windows.shown().hash(&mut h);
         self.session.document_id().hash(&mut h);
-        let home_collapsed = self.ui.tab == "Home"
-            && self.session.sel.is_collapsed()
-            && self.session.painter.is_none()
-            && self.session.column.is_none()
-            && !self.session.selects_whole_story();
-        home_collapsed.hash(&mut h);
-        if home_collapsed {
-            self.session.sel.focus.story.hash(&mut h);
-            self.session.sel.focus.path.hash(&mut h);
-            self.session.can_undo().hash(&mut h);
-            self.session.can_redo().hash(&mut h);
-            crate::ribbon::contextual_tabs(&self.session).hash(&mut h);
-            std::sync::Arc::as_ptr(&self.session.doc.styles).hash(&mut h);
-            self.session.doc.styles.gallery().len().hash(&mut h);
-            std::sync::Arc::as_ptr(&self.session.doc.numbering).hash(&mut h);
-            for c in &self.session.doc.settings.theme_colors {
-                (c.0, c.1, c.2).hash(&mut h);
-            }
-            let st = wordcraft_engine::cmd::format::cached_state(&self.session);
-            hash_json_value(&st, &mut h);
-            if let Some(p) = self.session.doc.para_at(&self.session.sel.focus) {
-                p.props.align.hash(&mut h);
-                p.props.bidi.hash(&mut h);
-                p.props.numbering.is_some().hash(&mut h);
-                if let Some(n) = &p.props.numbering {
-                    (n.num, n.level).hash(&mut h);
-                }
-            }
-        } else {
+        let tab_fast = self.hash_collapsed_tab_state(&mut h);
+        tab_fast.hash(&mut h);
+        if !tab_fast {
             self.session.rev().hash(&mut h);
             self.session.sel.anchor.hash(&mut h);
             self.session.sel.focus.hash(&mut h);
@@ -447,6 +405,7 @@ impl WordApp {
         v.track_changes_pane.hash(&mut h);
         v.proofing.hash(&mut h);
         v.hide_white_space.hash(&mut h);
+        v.typewriter_scroll.hash(&mut h);
         v.full_screen.hash(&mut h);
         v.hide_ink.hash(&mut h);
         v.design_mode.hash(&mut h);
@@ -583,6 +542,47 @@ impl WordApp {
         self.command_states.revision().hash(&mut h);
         Some(h.finish())
     }
+
+    /// Hashes tab-visible state without `session.rev()` when the caret is collapsed on a ribbon
+    /// tab whose controls don't depend on raw document text, avoiding a full ribbon rebuild on
+    /// every keystroke. Returns `true` when the fast path applies.
+    fn hash_collapsed_tab_state(&self, h: &mut impl std::hash::Hasher) -> bool {
+        use std::hash::Hash as _;
+        if !self.session.sel.is_collapsed() || self.session.painter.is_some() || self.session.column.is_some() || self.session.selects_whole_story() {
+            return false;
+        }
+        let tab = self.ui.tab.as_str();
+        if !matches!(tab, "Home" | "Insert" | "Review" | "View" | "Developer" | "Help") {
+            return false;
+        }
+        self.session.sel.focus.story.hash(h);
+        self.session.sel.focus.path.hash(h);
+        self.session.can_undo().hash(h);
+        self.session.can_redo().hash(h);
+        crate::ribbon::contextual_tabs(&self.session).hash(h);
+        if tab == "Home" {
+            std::sync::Arc::as_ptr(&self.session.doc.styles).hash(h);
+            self.session.doc.styles.gallery().len().hash(h);
+            std::sync::Arc::as_ptr(&self.session.doc.numbering).hash(h);
+            for c in &self.session.doc.settings.theme_colors {
+                (c.0, c.1, c.2).hash(h);
+            }
+            let st = wordcraft_engine::cmd::format::cached_state(&self.session);
+            hash_json_value(&st, h);
+            if let Some(p) = self.session.doc.para_at(&self.session.sel.focus) {
+                p.props.align.hash(h);
+                p.props.bidi.hash(h);
+                p.props.numbering.is_some().hash(h);
+                if let Some(n) = &p.props.numbering {
+                    (n.num, n.level).hash(h);
+                }
+            }
+        } else if tab == "Insert" {
+            self.session.building_blocks.len().hash(h);
+            self.session.doc.glossary.len().hash(h);
+        }
+        true
+    }
 }
 
 /// Hashes a cached `format::state` JSON value without allocating.
@@ -633,6 +633,10 @@ pub(crate) fn status_count_text(unit: StatusCount, total: usize, selected: Optio
         (StatusCount::CharactersNoSpaces, None) => crate::i18n::fmt(tl!("{chars} characters (no spaces)"), &[("chars", &total.to_string())]),
         (StatusCount::CharactersNoSpaces, Some(n)) => {
             crate::i18n::fmt(tl!("{selected} of {chars} characters (no spaces)"), &[("selected", &n.to_string()), ("chars", &total.to_string())])
+        }
+        (StatusCount::ReadingTime, None) => crate::i18n::fmt(tl!("{minutes} min read"), &[("minutes", &total.to_string())]),
+        (StatusCount::ReadingTime, Some(n)) => {
+            crate::i18n::fmt(tl!("{selected} of {minutes} min read"), &[("selected", &n.to_string()), ("minutes", &total.to_string())])
         }
     }
 }
