@@ -4225,3 +4225,19 @@ fn format_painter_click_or_drag_delivered_in_one_frame_paints_the_target() {
         assert!(s.painter.is_none(), "drag={drag}: the painter is used up");
     }
 }
+
+#[test]
+fn vertical_caret_delta_centers_line_in_typewriter_mode() {
+    let view = (100.0, 700.0); // center = 400.0
+    // Caret near bottom of viewport: normal mode stays put (padded bottom 640 <= 700),
+    // typewriter mode scrolls down to center midpoint (570 -> 400 => +170).
+    let normal = super::vertical_caret_delta(560.0, 20.0, (500.0, 640.0), view, false);
+    assert_eq!(normal, 0.0);
+    let typewriter = super::vertical_caret_delta(560.0, 20.0, (500.0, 640.0), view, true);
+    assert!(typewriter > 100.0, "expected positive scroll down, got {typewriter}");
+    // Caret near top of viewport: typewriter mode scrolls up (negative delta).
+    let above = super::vertical_caret_delta(190.0, 20.0, (130.0, 270.0), view, true);
+    assert!(above < -100.0, "expected negative scroll up, got {above}");
+    // Already centered: deadband returns 0.0.
+    assert_eq!(super::vertical_caret_delta(390.0, 20.0, (330.0, 470.0), view, true), 0.0);
+}

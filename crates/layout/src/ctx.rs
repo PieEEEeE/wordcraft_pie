@@ -298,14 +298,10 @@ impl Ctx<'_> {
     /// document order (only for paragraphs that will show).
     /// Whether `p` gets a list label ([`Ctx::next_label`] is `Some`), without counting it.
     pub(crate) fn has_label(&self, p: &Paragraph) -> bool {
-        p.props
-            .numbering
-            .or_else(|| self.doc.styles.resolve_para(&p.props).numbering)
-            .filter(|n| n.num != 0)
-            .is_some_and(|n| self.numbering.shows_label(n.num, n.level))
+        self.doc.styles.para_numbering(&p.props).is_some_and(|n| self.numbering.shows_label(n.num, n.level))
     }
     pub(crate) fn next_label(&mut self, p: &Paragraph) -> Option<(String, Level)> {
-        let n = p.props.numbering.or_else(|| self.doc.styles.resolve_para(&p.props).numbering).filter(|n| n.num != 0)?;
+        let n = self.doc.styles.para_numbering(&p.props)?;
         if let Some(log) = &mut self.num_log
             && !log.contains(&n.num)
         {

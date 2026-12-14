@@ -341,6 +341,19 @@ impl Session {
         if self.prefs.count_notes { self.doc.word_count_including_notes() } else { self.doc.word_count() }
     }
 
+    /// Word and character counts for the counted stories, reusing cached per-block counts so typing
+    /// in a single paragraph does not re-scan the entire document or allocate a whole-document string.
+    pub fn text_counts_cached(&self, cache: &mut wordcraft_doc::BlockCountCache) -> wordcraft_doc::TextCounts {
+        if !self.prefs.count_notes {
+            return self.doc.story_text_counts_cached(StoryRef::Body, cache);
+        }
+        let mut total = wordcraft_doc::TextCounts::default();
+        for st in self.doc.counted_stories() {
+            total = total.add(self.doc.story_text_counts_cached(st, cache));
+        }
+        total
+    }
+
     /// The stories the Word Count dialog and the status bar count: the body plus notes and text
     /// boxes when [`Prefs::count_notes`] is on ([`Document::counted_stories`]).
     pub fn counted_stories(&self) -> Vec<StoryRef> {

@@ -1,11 +1,11 @@
 use super::glyphs::{Authors, upright_east_asian};
-use super::lines::{LineRender, lines};
+use super::lines::{LineRender, lines, lines_background_at};
 use super::objects::{ShapeLook, effects_in, graphic_draws, object_draws, shape_draws, spun};
 use super::options::{DisplayOptions, Hidden, MarkupOptions};
 use super::paint::Stroke;
 use super::{
-    BezPath, Border, BorderStyle, ChangeBar, Document, Draw, HashMap, InlineObject, LineEnd, Page, Placed, Rect, Rgb, Spin, StoryRef, TextDirection,
-    Underline,
+    BezPath, Border, BorderStyle, ChangeBar, Document, Draw, HashMap, InlineObject, LineEnd, Page, ParaLayout, Placed, Rect, Rgb, Spin, StoryRef,
+    TextDirection, Underline,
 };
 
 /// Colour of moved text (both ends of a tracked move).
@@ -28,14 +28,26 @@ pub(super) fn stroke_of(u: Underline) -> Stroke {
     }
 }
 
+/// Shared context threaded through display-list emission.
+#[derive(Clone, Copy)]
+struct DisplayCtx<'a, 'author_doc> {
+    doc: &'a Document,
+    opts: &'a DisplayOptions,
+    authors: &'a Authors<'author_doc>,
+    alpha: f32,
+    y_band: Option<(f32, f32)>,
+}
+
 /// Draw items for a page.
 pub fn page_display(doc: &Document, page: &Page, opts: &DisplayOptions) -> Vec<Draw> {
     let mut out = Vec::new();
     let (ha, ba) = dimming(opts);
     let authors = Authors::new(doc);
-    stories_display(doc, &[&page.header[..], &page.footer[..]], None, opts, &authors, ha, &mut out);
-    stories_display(doc, &[&page.items[..]], None, opts, &authors, ba, &mut out);
-    body_change_bars(doc, page, &page.items, opts, ba, &mut out);
+    let hf_ctx = DisplayCtx { doc, opts, authors: &authors, alpha: ha, y_band: None };
+    let body_ctx = DisplayCtx { doc, opts, authors: &authors, alpha: ba, y_band: None };
+    stories_display(hf_ctx, &[&page.header[..], &page.footer[..]], None, &mut out);
+    stories_display(body_ctx, &[&page.items[..]], None, &mut out);
+    body_change_bars(doc, page, &page.items, opts, (ba, None), &mut out);
     out
 }
 
@@ -84,6 +96,7 @@ impl<'a> ItemDisplay<'a> {
         let mut out = Vec::new();
         let items = std::slice::from_ref(it);
         let (_, ba) = dimming(opts);
+        let ctx = DisplayCtx { doc: self.doc, opts, authors: &self.authors, alpha: ba, y_band: None };
         if let Placed::Lines { story: StoryRef::Part(id), .. } = it
             && let Some(w) = self.warps.get(id)
         {
@@ -95,19 +108,19 @@ impl<'a> ItemDisplay<'a> {
                 warped_text(text, &mut out);
             } else if !on_page {
                 // Not one of the page's own items: drawn on its own, as before.
-                stories_display(self.doc, &[items], Some(&self.clips), opts, &self.authors, ba, &mut out);
+                stories_display(ctx, &[items], Some(&self.clips), &mut out);
             }
-            body_change_bars(self.doc, self.page, items, opts, ba, &mut out);
+            body_change_bars(self.doc, self.page, items, opts, (ba, None), &mut out);
             return out;
         }
-        stories_display(self.doc, &[items], Some(&self.clips), opts, &self.authors, ba, &mut out);
+        stories_display(ctx, &[items], Some(&self.clips), &mut out);
         // A line of a turned text box turns with it (as `stories_display` turns them on a page).
         if let Some((_, rect, spin)) = turned_frame(&self.turned, it).and_then(|k| self.turned.get(k)) {
             let mut turned = Vec::new();
             spun(*spin, *rect, std::mem::take(&mut out), &mut turned);
             out = turned;
         }
-        body_change_bars(self.doc, self.page, items, opts, ba, &mut out);
+        body_change_bars(self.doc, self.page, items, opts, (ba, None), &mut out);
         out
     }
 }
@@ -116,12 +129,38 @@ impl<'a> ItemDisplay<'a> {
 /// strength with the opacity to draw it at. A dimmed layer is faded as one picture, as Word dims
 /// it: where its lines or fills overlap (a table's borders meeting) they don't darken each other.
 pub fn page_layers(doc: &Document, page: &Page, opts: &DisplayOptions) -> [(f32, Vec<Draw>); 2] {
+    page_layers_band(doc, page, opts, None)
+}
+
+/// Like [`page_layers`], culling items and lines guaranteed not to paint inside the vertical page
+/// band `y0..=y1` (in page points), for incremental dirty-strip rasterization.
+pub fn page_layers_in_y(doc: &Document, page: &Page, opts: &DisplayOptions, y0: f32, y1: f32) -> [(f32, Vec<Draw>); 2] {
+    let band = (y0.is_finite() && y1.is_finite()).then(|| (y0.min(y1), y0.max(y1)));
+    page_layers_band(doc, page, opts, band)
+}
+
+fn page_layers_band(doc: &Document, page: &Page, opts: &DisplayOptions, y_band: Option<(f32, f32)>) -> [(f32, Vec<Draw>); 2] {
     let (ha, ba) = dimming(opts);
     let (mut hf, mut body) = (Vec::new(), Vec::new());
     let authors = Authors::new(doc);
-    stories_display(doc, &[&page.header[..], &page.footer[..]], None, opts, &authors, 1.0, &mut hf);
-    stories_display(doc, &[&page.items[..]], None, opts, &authors, 1.0, &mut body);
-    body_change_bars(doc, page, &page.items, opts, 1.0, &mut body);
+    let ctx = DisplayCtx { doc, opts, authors: &authors, alpha: 1.0, y_band };
+    stories_display(ctx, &[&page.header[..], &page.footer[..]], None, &mut hf);
+    stories_display(ctx, &[&page.items[..]], None, &mut body);
+    body_change_bars(doc, page, &page.items, opts, (1.0, y_band), &mut body);
+    [(ha, hf), (ba, body)]
+}
+
+/// Background-only draw items (`Draw::Fill`, filled `Draw::Shape`, `Draw::Clip`, `Draw::Figure`)
+/// covering page point `(x, y)`, as two layers matching [`page_layers`], without building glyph
+/// runs or marks for the page.
+pub fn page_background_layers_at(doc: &Document, page: &Page, opts: &DisplayOptions, x: f32, y: f32) -> [(f32, Vec<Draw>); 2] {
+    let (ha, ba) = dimming(opts);
+    let (mut hf, mut body) = (Vec::new(), Vec::new());
+    let authors = Authors::new(doc);
+    let point = wordcraft_geom::Point::new(x, y);
+    let ctx = DisplayCtx { doc, opts, authors: &authors, alpha: 1.0, y_band: None };
+    stories_backgrounds_at(ctx, &[&page.header[..], &page.footer[..]], point, &mut hf);
+    stories_backgrounds_at(ctx, &[&page.items[..]], point, &mut body);
     [(ha, hf), (ba, body)]
 }
 
@@ -131,26 +170,72 @@ fn dimming(opts: &DisplayOptions) -> (f32, f32) {
     (a(opts.dim_header), a(opts.dim_body))
 }
 
-fn body_change_bars(doc: &Document, page: &Page, items: &[Placed], opts: &DisplayOptions, alpha: f32, out: &mut Vec<Draw>) {
+fn body_change_bars(
+    doc: &Document,
+    page: &Page,
+    items: &[Placed],
+    opts: &DisplayOptions,
+    (alpha, y_band): (f32, Option<(f32, f32)>),
+    out: &mut Vec<Draw>,
+) {
     if opts.markup && (opts.revisions.insertions_deletions || opts.revisions.formatting) && opts.revisions.changed_lines != ChangeBar::None {
-        change_bars(doc, page, items, &opts.revisions, alpha, out);
+        change_bars(doc, page, items, &opts.revisions, (alpha, y_band), out);
     }
 }
 
-/// Draw items for the placed items of `stories`, faded by `a`.
+fn para_can_y_cull(doc: &Document, story: StoryRef, path: &super::Path, pl: &ParaLayout) -> bool {
+    doc.para(story, path).is_none_or(|p| p.objects.is_empty()) && !pl.styles.iter().any(|s| s.rc.text_effects.is_some())
+}
+
+fn para_overhang(pl: &ParaLayout) -> f32 {
+    pl.styles
+        .iter()
+        .map(|s| {
+            let sz = if s.rc.size.is_finite() { s.rc.size.max(0.0) } else { 12.0 };
+            let sh = if s.shift.is_finite() { s.shift.abs() } else { 0.0 };
+            let bd = s.rc.border.as_ref().map_or(0.0, |b| b.space + rule_width(b));
+            sz * 2.0 + sh + bd
+        })
+        .fold(48.0f32, f32::max)
+        .max(48.0)
+}
+
+fn placed_overlaps_y(doc: &Document, it: &Placed, (y0, y1): (f32, f32)) -> bool {
+    match it {
+        Placed::Fill { rect, .. } => rect.bottom() >= y0 && rect.y <= y1,
+        Placed::Rule { y0: ry0, y1: ry1, border } => {
+            let pad = rule_width(border) * 3.0 + 4.0;
+            ry0.max(*ry1) + pad >= y0 && ry0.min(*ry1) - pad <= y1
+        }
+        Placed::Image { rect, spin, .. } | Placed::Graphic { rect, spin, .. } | Placed::Clip { rect, spin, .. } => {
+            !spin.is_identity() || (rect.bottom() + 8.0 >= y0 && rect.y - 8.0 <= y1)
+        }
+        Placed::Shape { rect, spin, effects, stroke_width, .. } => {
+            if !spin.is_identity() || *effects != wordcraft_doc::effects::ShapeEffects::default() {
+                return true;
+            }
+            let pad = stroke_width.max(0.0) * 4.0 + 36.0;
+            rect.bottom() + pad >= y0 && rect.y - pad <= y1
+        }
+        Placed::Lines { story, path, para, turn, .. } => {
+            if turn.is_turned() || !para_can_y_cull(doc, *story, path, para) {
+                return true;
+            }
+            let (top, bot) = it.vertical_span();
+            let pad = para_overhang(para);
+            bot + pad >= y0 && top - pad <= y1
+        }
+        Placed::Cell { .. } | Placed::Object { .. } => false,
+    }
+}
+
+/// Draw items for the placed items of `stories`, faded by `ctx.alpha`.
 /// `shared` gives the page's clipped cells when the caller worked them out already.
-fn stories_display(
-    doc: &Document,
-    stories: &[&[Placed]],
-    shared: Option<&Clips>,
-    opts: &DisplayOptions,
-    authors: &Authors,
-    a: f32,
-    out: &mut Vec<Draw>,
-) {
-    let hidden = opts.hide_object.as_ref().map(|p| Hidden::new(doc, p));
+fn stories_display(ctx: DisplayCtx<'_, '_>, stories: &[&[Placed]], shared: Option<&Clips>, out: &mut Vec<Draw>) {
+    let hidden = ctx.opts.hide_object.as_ref().map(|p| Hidden::new(ctx.doc, p));
+    let unculled = DisplayCtx { y_band: None, ..ctx };
     for items in stories {
-        let warps = warped_boxes(doc, items);
+        let warps = warped_boxes(ctx.doc, items);
         let frames = text_frames(items);
         let mut spun_frames: Vec<usize> = Vec::new();
         let own;
@@ -173,8 +258,13 @@ fn stories_display(
                 && let Some(rect) = cell_clip(clips, *story, &path.0)
                 && turned_frame(&frames, it).is_none()
             {
+                if let Some((y0, y1)) = ctx.y_band
+                    && (rect.bottom() < y0 || rect.y > y1 || !placed_overlaps_y(ctx.doc, it, (y0, y1)))
+                {
+                    continue;
+                }
                 let mut inner = Vec::new();
-                item(doc, it, opts, authors, a, &mut inner);
+                item(ctx, it, &mut inner);
                 out.push(Draw::Clip { rect, items: inner });
                 continue;
             }
@@ -188,7 +278,10 @@ fn stories_display(
                     if let Some((_, rect, warp)) = warps.iter().find(|(w, ..)| w == id) {
                         let lines: Vec<&Placed> =
                             items.iter().filter(|i| matches!(i, Placed::Lines { story: StoryRef::Part(s), .. } if s == id)).collect();
-                        warped_text(WarpedText { doc, lines: &lines, rect: *rect, warp, opts, authors, alpha: a }, out);
+                        warped_text(
+                            WarpedText { doc: ctx.doc, lines: &lines, rect: *rect, warp, opts: ctx.opts, authors: ctx.authors, alpha: ctx.alpha },
+                            out,
+                        );
                     }
                 }
                 _ => match turned_frame(&frames, it) {
@@ -196,30 +289,114 @@ fn stories_display(
                     // centre, where its first one is. Linked boxes show one story: each line goes
                     // with the box it was laid out in.
                     Some(k) => {
-                        if spun_frames.contains(&k) {
-                            continue;
-                        }
-                        spun_frames.push(k);
-                        if let Some((_, rect, spin)) = frames.get(k) {
-                            let mut inner = Vec::new();
-                            for line in items.iter().filter(|i| turned_frame(&frames, i) == Some(k)) {
-                                if let Placed::Lines { story, path, .. } = line
-                                    && let Some(rect) = cell_clip(clips, *story, &path.0)
-                                {
-                                    let mut clipped = Vec::new();
-                                    item(doc, line, opts, authors, a, &mut clipped);
-                                    inner.push(Draw::Clip { rect, items: clipped });
-                                } else {
-                                    item(doc, line, opts, authors, a, &mut inner);
-                                }
-                            }
-                            super::objects::spun(*spin, *rect, inner, out);
+                        if !spun_frames.contains(&k) {
+                            spun_frames.push(k);
+                            emit_turned_frame(unculled, items, &frames, clips, k, out);
                         }
                     }
-                    None => item(doc, it, opts, authors, a, out),
+                    None => {
+                        if let Some(band) = ctx.y_band
+                            && !placed_overlaps_y(ctx.doc, it, band)
+                        {
+                            continue;
+                        }
+                        item(ctx, it, out);
+                    }
                 },
             }
         }
+    }
+}
+
+fn emit_turned_frame(ctx: DisplayCtx<'_, '_>, items: &[Placed], frames: &[(u32, Rect, Spin)], clips: &Clips, k: usize, out: &mut Vec<Draw>) {
+    let Some((_, rect, spin)) = frames.get(k) else { return };
+    let mut inner = Vec::new();
+    for line in items.iter().filter(|i| turned_frame(frames, i) == Some(k)) {
+        if let Placed::Lines { story, path, .. } = line
+            && let Some(clip) = cell_clip(clips, *story, &path.0)
+        {
+            let mut clipped = Vec::new();
+            item(ctx, line, &mut clipped);
+            inner.push(Draw::Clip { rect: clip, items: clipped });
+        } else {
+            item(ctx, line, &mut inner);
+        }
+    }
+    super::objects::spun(*spin, *rect, inner, out);
+}
+
+fn stories_backgrounds_at(ctx: DisplayCtx<'_, '_>, stories: &[&[Placed]], point: wordcraft_geom::Point, out: &mut Vec<Draw>) {
+    let hidden = ctx.opts.hide_object.as_ref().map(|p| Hidden::new(ctx.doc, p));
+    for items in stories {
+        let warps = warped_boxes(ctx.doc, items);
+        let frames = text_frames(items);
+        let clips = clipped_cells(items);
+        for it in items.iter() {
+            if hidden.as_ref().is_some_and(|h| h.hides(it)) {
+                continue;
+            }
+            if let Placed::Lines { story, path, para, l0, l1, x, y, turn } = it {
+                if turn.is_turned() || matches!(story, StoryRef::Part(id) if warps.iter().any(|(w, ..)| w == id)) {
+                    item(ctx, it, out);
+                    continue;
+                }
+                if let Some(k) = turned_frame(&frames, it) {
+                    emit_turned_frame(ctx, std::slice::from_ref(it), &frames, &clips, k, out);
+                    continue;
+                }
+                let render = LineRender {
+                    doc: ctx.doc,
+                    story: *story,
+                    path,
+                    pl: para,
+                    range: *l0..*l1,
+                    origin: (*x, *y),
+                    opts: ctx.opts,
+                    authors: ctx.authors,
+                    alpha: ctx.alpha,
+                    down: false,
+                    y_band: None,
+                };
+                if let Some(clip) = cell_clip(&clips, *story, &path.0) {
+                    if clip.contains(point) {
+                        let mut inner = Vec::new();
+                        lines_background_at(render, point.y, &mut inner);
+                        if !inner.is_empty() {
+                            out.push(Draw::Clip { rect: clip, items: inner });
+                        }
+                    }
+                } else {
+                    lines_background_at(render, point.y, out);
+                }
+                continue;
+            }
+            item_backgrounds_at(ctx, it, point, out);
+        }
+    }
+}
+
+fn item_backgrounds_at(ctx: DisplayCtx<'_, '_>, it: &Placed, point: wordcraft_geom::Point, out: &mut Vec<Draw>) {
+    match it {
+        Placed::Fill { rect, color } if rect.contains(point) => {
+            out.push(Draw::Fill { rect: *rect, color: *color, alpha: ctx.alpha, text_bg: false });
+        }
+        Placed::Shape { rect, spin, .. } | Placed::Graphic { rect, spin, .. } if !spin.is_identity() || rect.contains(point) => {
+            item(ctx, it, out);
+        }
+        Placed::Clip { rect, spin, items } => {
+            if !spin.is_identity() {
+                item(ctx, it, out);
+            } else if rect.contains(point) {
+                let mut inner = Vec::new();
+                for child in items {
+                    item_backgrounds_at(ctx, child, point, &mut inner);
+                }
+                if !inner.is_empty() {
+                    out.push(Draw::Clip { rect: *rect, items: inner });
+                }
+            }
+        }
+        _ => {}
     }
 }
 
@@ -259,13 +436,14 @@ pub fn object_display(doc: &Document, page: &Page, o: &InlineObject, rect: Rect,
     object_draws(o, rect, Spin::default(), 1.0, opts, None, &mut out);
     let Some(id) = text_box else { return out };
     let authors = Authors::new(doc);
+    let ctx = DisplayCtx { doc, opts, authors: &authors, alpha: 1.0, y_band: None };
     for items in [&page.items, &page.header, &page.footer] {
         let lines: Vec<&Placed> = items.iter().filter(|i| matches!(i, Placed::Lines { story: StoryRef::Part(s), .. } if *s == id)).collect();
         match warped_boxes(doc, items).into_iter().find(|(w, ..)| *w == id) {
             Some((_, rect, warp)) if !lines.is_empty() => {
                 warped_text(WarpedText { doc, lines: &lines, rect, warp: &warp, opts, authors: &authors, alpha: 1.0 }, &mut out)
             }
-            _ => lines.into_iter().for_each(|it| item(doc, it, opts, &authors, 1.0, &mut out)),
+            _ => lines.into_iter().for_each(|it| item(ctx, it, &mut out)),
         }
     }
     out
@@ -382,9 +560,10 @@ struct WarpedText<'doc, 'opts, 'lines, 'placed, 'authors, 'author_doc> {
 
 fn warped_text(input: WarpedText<'_, '_, '_, '_, '_, '_>, out: &mut Vec<Draw>) {
     let WarpedText { doc, lines, rect, warp, opts, authors, alpha } = input;
+    let ctx = DisplayCtx { doc, opts, authors, alpha, y_band: None };
     let mut raw = Vec::new();
     for it in lines {
-        item(doc, it, opts, authors, alpha, &mut raw);
+        item(ctx, it, &mut raw);
     }
     // The letters: runs with effects as they are, plain runs from their glyphs.
     let mut arts: Vec<(BezPath, Box<wordcraft_doc::wordart::TextEffects>, Rgb, f32)> = Vec::new();
@@ -424,7 +603,7 @@ pub const CHANGE_BAR: Rgb = Rgb(0x50, 0x50, 0x50);
 
 /// Bars in the margin beside body lines with tracked insertions or deletions, or (when shown)
 /// tracked formatting changes of their text, paragraph or paragraph mark.
-fn change_bars(doc: &Document, page: &Page, items: &[Placed], m: &MarkupOptions, alpha: f32, out: &mut Vec<Draw>) {
+fn change_bars(doc: &Document, page: &Page, items: &[Placed], m: &MarkupOptions, (alpha, y_band): (f32, Option<(f32, f32)>), out: &mut Vec<Draw>) {
     // Outside: the left margin, or the outer one of a right-hand page with mirrored margins.
     let right = match m.changed_lines {
         ChangeBar::Right => true,
@@ -438,6 +617,12 @@ fn change_bars(doc: &Document, page: &Page, items: &[Placed], m: &MarkupOptions,
         if turn.is_turned() {
             continue;
         }
+        if let Some((y0, y1)) = y_band {
+            let (top, bot) = it.vertical_span();
+            if bot + 4.0 < y0 || top - 4.0 > y1 {
+                continue;
+            }
+        }
         let Some(first) = pl.lines.get(*l0) else { continue };
         let (text, fmt) = (m.insertions_deletions, m.formatting);
         let para = doc.para(*story, path);
@@ -446,13 +631,18 @@ fn change_bars(doc: &Document, page: &Page, items: &[Placed], m: &MarkupOptions,
         let para_fmt = fmt && para.is_some_and(|p| p.props.fmt_change.is_some());
         for li in *l0..*l1 {
             let Some(line) = pl.lines.get(li) else { continue };
+            let top = y + (line.top - first.top);
+            if let Some((y0, y1)) = y_band
+                && (top + line.height + 4.0 < y0 || top - 4.0 > y1)
+            {
+                continue;
+            }
             let changed = para_fmt
                 || (line.c0..line.c1)
                     .filter_map(|k| pl.clusters.get(k).and_then(|c| pl.styles.get(c.style as usize)))
                     .any(|st| (text && (st.rc.ins.is_some() || st.rc.del.is_some())) || (fmt && st.rc.fmt.is_some()))
                 || (mark_rev && line.end == LineEnd::Para);
             if changed {
-                let top = y + (line.top - first.top);
                 out.push(Draw::Line {
                     x0: bx,
                     y0: top,
@@ -503,13 +693,14 @@ pub(super) fn char_box(b: &Border, x0: f32, x1: f32, top: f32, bottom: f32, alph
     out.push(rule(r, top, r, bottom, b, alpha));
 }
 
-fn item(doc: &Document, it: &Placed, opts: &DisplayOptions, authors: &Authors, alpha: f32, out: &mut Vec<Draw>) {
-    item_in(doc, it, opts, authors, alpha, Spin::default(), out)
+fn item(ctx: DisplayCtx<'_, '_>, it: &Placed, out: &mut Vec<Draw>) {
+    item_in(ctx, it, Spin::default(), out)
 }
 
 /// [`item`] drawn inside the turn `outer` (a turned Drawing Canvas's members): a shape's
 /// effects follow all the turns it is drawn inside.
-fn item_in(doc: &Document, it: &Placed, opts: &DisplayOptions, authors: &Authors, alpha: f32, outer: Spin, out: &mut Vec<Draw>) {
+fn item_in(ctx: DisplayCtx<'_, '_>, it: &Placed, outer: Spin, out: &mut Vec<Draw>) {
+    let DisplayCtx { doc, opts, authors, alpha, y_band } = ctx;
     match it {
         Placed::Fill { rect, color } => out.push(Draw::Fill { rect: *rect, color: *color, alpha, text_bg: false }),
         Placed::Rule { x0, y0, x1, y1, border } => out.push(rule(*x0, *y0, *x1, *y1, border, alpha)),
@@ -550,9 +741,10 @@ fn item_in(doc: &Document, it: &Placed, opts: &DisplayOptions, authors: &Authors
         }
         Placed::Graphic { rect, graphic, spin, .. } => spun(*spin, *rect, graphic_draws(doc, graphic, *rect, alpha), out),
         Placed::Clip { rect, spin, items } => {
+            let inner_ctx = if spin.is_identity() { ctx } else { DisplayCtx { y_band: None, ..ctx } };
             let mut inner = Vec::new();
             for it in items {
-                item_in(doc, it, opts, authors, alpha, spin.within(outer), &mut inner);
+                item_in(inner_ctx, it, spin.within(outer), &mut inner);
             }
             spun(*spin, *rect, vec![Draw::Clip { rect: *rect, items: inner }], out)
         }
@@ -571,6 +763,7 @@ fn item_in(doc: &Document, it: &Placed, opts: &DisplayOptions, authors: &Authors
                     authors,
                     alpha,
                     down: *turn == TextDirection::Down,
+                    y_band: None,
                 },
                 &mut items,
             );
@@ -586,7 +779,26 @@ fn item_in(doc: &Document, it: &Placed, opts: &DisplayOptions, authors: &Authors
             out.push(Draw::Turned { x: *x, y: *y, turn: *turn, items });
         }
         Placed::Lines { story, path, para, l0, l1, x, y, .. } => {
-            lines(LineRender { doc, story: *story, path, pl: para, range: *l0..*l1, origin: (*x, *y), opts, authors, alpha, down: false }, out)
+            let line_band = y_band.filter(|_| para_can_y_cull(doc, *story, path, para)).map(|(y0, y1)| {
+                let pad = para_overhang(para);
+                (y0 - pad, y1 + pad)
+            });
+            lines(
+                LineRender {
+                    doc,
+                    story: *story,
+                    path,
+                    pl: para,
+                    range: *l0..*l1,
+                    origin: (*x, *y),
+                    opts,
+                    authors,
+                    alpha,
+                    down: false,
+                    y_band: line_band,
+                },
+                out,
+            )
         }
     }
 }

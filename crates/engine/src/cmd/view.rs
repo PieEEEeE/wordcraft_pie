@@ -65,6 +65,10 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec::new("view.hideWhiteSpace", "Hide White Space", "View › Show", |s, v| toggle(s, v, |x| &mut x.hide_white_space))
             .params(r#"{"value"?: bool}"#)
             .pure(),
+        // Keep the active line vertically centered in the viewport while typing or moving the caret.
+        CommandSpec::new("view.typewriterScroll", "Typewriter Scrolling", "View › Show", |s, v| toggle(s, v, |x| &mut x.typewriter_scroll))
+            .params(r#"{"value"?: bool}"#)
+            .pure(),
         // Focus and Full Screen View (#1678) fill the screen; turning one on turns the other off.
         // Full Screen View has no key of its own: Customize Keyboard binds one.
         CommandSpec::new("view.focus", "Focus", "View › Immersive", |s, v| {

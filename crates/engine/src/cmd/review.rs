@@ -12,7 +12,7 @@ use crate::{CmdError, CmdResult, CommandSpec, Selection, Session, p};
 mod changes;
 mod comments;
 mod proofing;
-pub use proofing::thesaurus_word;
+pub use proofing::{READING_WPM, reading_time_minutes, thesaurus_word};
 
 pub(crate) use changes::ReviewTarget;
 pub use changes::{

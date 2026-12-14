@@ -393,6 +393,35 @@ impl StyleSheet {
         diff_patch(&chain(with), &chain(self.default_chr.clone()))
     }
 
+    /// The paragraph's effective list reference (`None` when unset or explicitly cleared with
+    /// `num == 0`), matching [`StyleSheet::resolve_para`] without cloning paragraph properties.
+    pub fn para_numbering(&self, p: &ParaProps) -> Option<NumRef> {
+        if let Some(n) = p.numbering {
+            return (n.num != 0).then_some(n);
+        }
+        let requested = p.style.as_deref().unwrap_or("Normal");
+        let start = if self.get(requested).is_some() { requested } else { "Normal" };
+        let mut seen = [""; 32];
+        let mut depth = 0usize;
+        let mut cur = self.get(start);
+        while let Some(s) = cur {
+            if depth >= seen.len() || seen.get(..depth).is_some_and(|v| v.contains(&s.id.as_str())) {
+                break;
+            }
+            if s.kind == StyleKind::Paragraph
+                && let Some(n) = s.para.numbering
+            {
+                return (n.num != 0).then_some(n);
+            }
+            if let Some(slot) = seen.get_mut(depth) {
+                *slot = s.id.as_str();
+            }
+            depth += 1;
+            cur = s.based_on.as_deref().and_then(|b| self.get(b));
+        }
+        self.default_para.numbering.filter(|n| n.num != 0)
+    }
+
     /// Resolve a paragraph's properties.
     pub fn resolve_para(&self, p: &ParaProps) -> ResolvedPara {
         self.resolve_para_in(p, None)
@@ -666,5 +695,37 @@ mod tests {
             CharProps { style: Some("Strong".into()), fmt_change: crate::props::PropChange::boxed(7, CharProps::default()), ..Default::default() };
         let run_direct = s.resolve_char(Some("Heading1"), &direct);
         assert_eq!(run_direct.fmt, Some(7), "direct formatting fmt_change on run must be preserved");
+    }
+
+    #[test]
+    fn para_numbering_matches_resolve_para() {
+        let mut s = StyleSheet::builtin();
+        let list1 = NumRef { num: 1, level: 0 };
+        let list2 = NumRef { num: 2, level: 1 };
+        let cleared = NumRef { num: 0, level: 0 };
+        s.styles.push(crate::styles::Style {
+            id: "ListBase".into(),
+            based_on: Some("Normal".into()),
+            para: ParaProps { numbering: Some(list1), ..Default::default() },
+            ..Default::default()
+        });
+        s.styles.push(crate::styles::Style { id: "ListChild".into(), based_on: Some("ListBase".into()), ..Default::default() });
+        s.styles.push(crate::styles::Style {
+            id: "ListClear".into(),
+            based_on: Some("ListBase".into()),
+            para: ParaProps { numbering: Some(cleared), ..Default::default() },
+            ..Default::default()
+        });
+        for props in [
+            ParaProps::default(),
+            ParaProps { style: Some("ListBase".into()), ..Default::default() },
+            ParaProps { style: Some("ListChild".into()), ..Default::default() },
+            ParaProps { style: Some("ListClear".into()), ..Default::default() },
+            ParaProps { style: Some("ListChild".into()), numbering: Some(cleared), ..Default::default() },
+            ParaProps { style: Some("ListChild".into()), numbering: Some(list2), ..Default::default() },
+            ParaProps { style: Some("NoSuchStyle".into()), ..Default::default() },
+        ] {
+            assert_eq!(s.para_numbering(&props), s.resolve_para(&props).numbering, "{props:?}");
+        }
     }
 }

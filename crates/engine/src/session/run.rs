@@ -53,11 +53,11 @@ impl Session {
     /// A command that changes nothing is not an edit: it adds no undo step, marks no
     /// unsaved changes, forces no relayout and leaves the redo stack alone (#23).
     fn unchanged(&self, doc: &Document, sel: &Selection, column: &Option<ColumnBlock>, pending: &Option<CharProps>) -> bool {
-        doc.same_content(&self.doc)
-            && *sel == self.sel
+        *sel == self.sel
             && *column == self.column
             && *pending == self.pending
             && !self.md_source.as_ref().is_some_and(|src| src.is_pending())
+            && doc.same_content(&self.doc)
     }
 
     /// A navigated style change is for the Accept or Reject that follows: a command that edits
@@ -434,7 +434,9 @@ impl Session {
                 crate::cmd::fmt_revisions::record(self, id, before);
             }
             self.doc.ensure_nonempty();
-            self.doc.prune_text_boxes();
+            if !(id == "text.insert" && sel_before.is_collapsed() && !self.prefs.overtype) {
+                self.doc.prune_text_boxes();
+            }
             // Whether the command left the document, the selection and the formatting
             // waiting at the caret as they were. A command that replaces the document —
             // a mail merge, a comparison — is not an edit of this one, whatever the new

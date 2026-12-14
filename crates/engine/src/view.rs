@@ -104,6 +104,9 @@ pub struct ViewState {
     /// carries it to the window.
     #[serde(default)]
     pub full_screen: bool,
+    /// View › Show › Typewriter Scrolling: keep the active typing line vertically centered in the viewport.
+    #[serde(default)]
+    pub typewriter_scroll: bool,
 }
 
 /// Where the Styles pane sits (`view.stylesPaneDock`, #1756).
@@ -216,6 +219,7 @@ impl Default for ViewState {
             outline: Default::default(),
             design_mode: false,
             full_screen: false,
+            typewriter_scroll: false,
         }
     }
 }

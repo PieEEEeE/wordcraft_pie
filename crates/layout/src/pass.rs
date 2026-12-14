@@ -607,7 +607,8 @@ fn evict_unused(cache: &mut LayoutCache) {
 }
 
 fn index_lines(pages: &[Page]) -> HashMap<(StoryRef, Path), Vec<(usize, usize)>> {
-    let mut index: HashMap<(StoryRef, Path), Vec<(usize, usize)>> = HashMap::new();
+    let cap = pages.iter().fold(0usize, |n, p| n.saturating_add(p.items.len())).min(16_384);
+    let mut index: HashMap<(StoryRef, Path), Vec<(usize, usize)>> = HashMap::with_capacity(cap);
     for (pi, p) in pages.iter().enumerate() {
         for (ii, it) in p.items.iter().enumerate() {
             if let Placed::Lines { story, path, .. } = it {

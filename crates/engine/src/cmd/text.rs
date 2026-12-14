@@ -11,6 +11,7 @@ use crate::{CmdError, CmdResult, CommandSpec, Selection, Session, p};
 mod autoformat;
 mod delete;
 mod enter_tab;
+mod quick_edit;
 mod unicode;
 
 use autoformat::insert;
@@ -18,6 +19,7 @@ pub(crate) use autoformat::smart_quote;
 use delete::{backspace, delete, delete_sentence_back, delete_word_back, delete_word_fwd};
 pub use enter_tab::MAX_TYPED_PARAGRAPHS;
 use enter_tab::{back_tab, line_break, new_paragraph, tab};
+use quick_edit::{delete_paragraph, duplicate_paragraph, insert_paragraph_above, insert_paragraph_below, transpose};
 use unicode::{ins_char, insert_break, insert_code, toggle_unicode};
 pub use unicode::{oem_code_page, system_code_pages, system_oem_code_page};
 
@@ -26,6 +28,11 @@ pub fn specs() -> Vec<CommandSpec> {
     vec![
         CommandSpec::new("text.insert", "Type Text", "Editing", insert).params(r#"{"text": string, "raw"?: bool, "paragraphs"?: bool} (paragraphs: each line a paragraph, one undo step, at most 10000 lines)"#),
         CommandSpec::new("text.newParagraph", "New Paragraph", "Editing", new_paragraph).key("Enter"),
+        CommandSpec::new("text.insertParagraphAbove", "Insert Paragraph Above", "Editing", insert_paragraph_above),
+        CommandSpec::new("text.insertParagraphBelow", "Insert Paragraph Below", "Editing", insert_paragraph_below),
+        CommandSpec::new("text.duplicateParagraph", "Duplicate Paragraph", "Editing", duplicate_paragraph),
+        CommandSpec::new("text.deleteParagraph", "Delete Paragraph", "Editing", delete_paragraph),
+        CommandSpec::new("text.transpose", "Transpose Characters", "Editing", transpose),
         CommandSpec::new("text.lineBreak", "Line Break", "Editing", line_break).key("Shift+Enter"),
         CommandSpec::new("text.pageBreak", "Page Break", "Insert › Pages", |s, _| insert_break(s, PAGE_BREAK)).key("Mod+Enter"),
         CommandSpec::new("text.columnBreak", "Column Break", "Layout › Breaks", |s, _| insert_break(s, COLUMN_BREAK)).key("Mod+Shift+Enter"),

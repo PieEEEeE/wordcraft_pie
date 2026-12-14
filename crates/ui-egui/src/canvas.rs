@@ -287,6 +287,9 @@ pub struct CanvasState {
     pub(crate) paste_event_consumed_same_frame: bool,
     /// Mod+Shift+V was pressed in this frame, before `run_fired` runs in the next frame (#8547).
     pub(crate) mod_shift_v_pressed: bool,
+    /// Cumulative frame number on which the page last received editor key input, kept across
+    /// same-frame discard passes so CaretGlide still detects keyboard movement on pass 2.
+    pub(crate) key_input_frame: Option<u64>,
 }
 
 type TablePreviewKey = ((String, serde_json::Value, u64, u64, wordcraft_engine::Selection), Arc<DocLayout>);
@@ -515,6 +518,7 @@ impl Default for CanvasState {
             paste_event_follows_chord: cfg!(target_arch = "wasm32"),
             paste_event_consumed_same_frame: false,
             mod_shift_v_pressed: false,
+            key_input_frame: None,
         }
     }
 }
@@ -762,6 +766,19 @@ fn overshoot(target: (f32, f32), view: (f32, f32)) -> f64 {
     }
 }
 
+/// Vertical scroll delta to follow the caret: keeps the padded caret rect inside `view_y`, or
+/// centers the active line vertically when Typewriter Scrolling is enabled.
+fn vertical_caret_delta(caret_top: f32, caret_height: f32, padded_y: (f32, f32), view_y: (f32, f32), typewriter: bool) -> f64 {
+    if typewriter {
+        let mid = caret_top + caret_height * 0.5;
+        let center = (view_y.0 + view_y.1) * 0.5;
+        let dy = f64::from(mid - center);
+        if dy.abs() > 1.0 { dy } else { 0.0 }
+    } else {
+        overshoot(padded_y, view_y)
+    }
+}
+
 /// Runs the one page tool of this pass: the ink or table pen while one is on, else the text tool.
 fn run_page_tool(app: &mut WordApp, ui: &Ui, layout: &Arc<DocLayout>, body: &PageBody<'_>, pass: &ToolPass) -> ToolHostResponse {
     // Page keys reach the page in every tool mode, once per pass, before the host runs.
@@ -936,6 +953,10 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
             crate::dialogs_smart_art::frame_button(app, ui, body.pages, layout);
             if let Some(pass) = body.pass {
                 ran = true;
+                if !pass.editor_input.is_empty() {
+                    app.canvas.key_input_frame = Some(ui.ctx().cumulative_frame_nr());
+                }
+                let rev_before = app.session.rev();
                 let response = run_page_tool(app, ui, layout, body, pass);
                 // A right click the page tool left asks for the menu: what it clicked becomes the selection first, so
                 // the menu acts on it (the page tool takes the primary button only).
@@ -943,7 +964,13 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
                     input::handle_secondary_selection(app, body, layout, request.at);
                 }
                 tool_response = Some(response);
-                caret::paint_caret(app, ui, pass, body, Env::of(ui).motion.mode);
+                if app.session.rev() != rev_before {
+                    ui.ctx().request_discard("the page's input changed the document");
+                }
+                let discarding = ui.ctx().will_discard();
+                if !discarding {
+                    caret::paint_caret(app, ui, pass, body, Env::of(ui).motion.mode);
+                }
                 // This pass's keys and press have moved the caret: follow it, not the one from before the pass.
                 let fresh = app.session.layout();
                 caret_after = fresh.caret_on(&preview_sel(app).unwrap_or(app.session.sel_ends()).focus, app.session.page_hint);
@@ -955,10 +982,17 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
                         Some(placed) => {
                             let s = placed.scale as f32;
                             let top_left = placed.to_screen(Point::new(f64::from(c.x), f64::from(c.top)));
-                            let r = Rect::from_min_size(top_left, vec2((c.width * s).max(2.0), c.height * s)).expand2(vec2(40.0, 60.0));
+                            let caret_h = c.height * s;
+                            let r = Rect::from_min_size(top_left, vec2((c.width * s).max(2.0), caret_h)).expand2(vec2(40.0, 60.0));
                             fix.delta = (
                                 overshoot((r.min.x, r.max.x), (body.rect.min.x, body.rect.max.x)),
-                                overshoot((r.min.y, r.max.y), (body.rect.min.y, body.rect.max.y)),
+                                vertical_caret_delta(
+                                    top_left.y,
+                                    caret_h,
+                                    (r.min.y, r.max.y),
+                                    (body.rect.min.y, body.rect.max.y),
+                                    app.session.view.typewriter_scroll,
+                                ),
                             );
                         }
                         None => {
@@ -968,16 +1002,18 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
                         }
                     }
                 }
-                // The mini toolbar's anchor is settled in the pass that shows it. Anchor only to visible
-                // selection geometry, and to the live selection while a preview moves the text.
-                let anchor_rects = if app.canvas.command_previewed.is_some() {
-                    live_selection_screen_rects(app, body.pages)
-                } else {
-                    screen_rects(&selected, body.pages)
-                };
-                app.canvas.mini_anchor = crate::mini_toolbar::visible_anchor(anchor_rects, body.view.rect, crate::mini_toolbar::starts_rtl(app));
-                // The bar is its own floating layer: shown after the host, it keeps its buttons' presses (S-L410).
-                crate::mini_toolbar::show(app, ui, body);
+                if !discarding {
+                    // The mini toolbar's anchor is settled in the pass that shows it. Anchor only to visible
+                    // selection geometry, and to the live selection while a preview moves the text.
+                    let anchor_rects = if app.canvas.command_previewed.is_some() {
+                        live_selection_screen_rects(app, body.pages)
+                    } else {
+                        screen_rects(&selected, body.pages)
+                    };
+                    app.canvas.mini_anchor = crate::mini_toolbar::visible_anchor(anchor_rects, body.view.rect, crate::mini_toolbar::starts_rtl(app));
+                    // The bar is its own floating layer: shown after the host, it keeps its buttons' presses (S-L410).
+                    crate::mini_toolbar::show(app, ui, body);
+                }
             }
         });
     let caret = caret_after.or(caret);
@@ -1008,9 +1044,12 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
     {
         let s = rect.height() / page_h;
         let top_left = rect.min + vec2(c.x * s, c.top * s);
-        let r = Rect::from_min_size(top_left, vec2((c.width * s).max(2.0), c.height * s)).expand2(vec2(40.0, 60.0));
-        fix.delta =
-            (overshoot((r.min.x, r.max.x), (body_rect.min.x, body_rect.max.x)), overshoot((r.min.y, r.max.y), (body_rect.min.y, body_rect.max.y)));
+        let caret_h = c.height * s;
+        let r = Rect::from_min_size(top_left, vec2((c.width * s).max(2.0), caret_h)).expand2(vec2(40.0, 60.0));
+        fix.delta = (
+            overshoot((r.min.x, r.max.x), (body_rect.min.x, body_rect.max.x)),
+            vertical_caret_delta(top_left.y, caret_h, (r.min.y, r.max.y), (body_rect.min.y, body_rect.max.y), app.session.view.typewriter_scroll),
+        );
         fix.go_to = None;
     }
     // A jump to a page that was not placed at all (`go_to`) puts the caret's line at the view's top edge: the follow
@@ -1062,6 +1101,17 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
         let _ = app.run("view.zoom", json!({"value": pct}));
     } else {
         sync_fit_zoom(app, state.zoom);
+    }
+    if ui.ctx().will_discard() {
+        app.canvas.view = state;
+        if out.toggle_white_space {
+            let _ = app.run("view.hideWhiteSpace", json!({"value": !app.session.view.hide_white_space}));
+        }
+        dismiss_balloon_on_canvas_click(app, &out);
+        if app.canvas.context_request.is_none() {
+            app.canvas.context_request = context_ask_from(strip_click, tool_response.as_ref());
+        }
+        return;
     }
     let caret_span = caret.as_ref().and_then(|c| {
         let r = out.layout.rects.get(c.page)?;
@@ -1117,15 +1167,19 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
     }
     // The one context-menu ask of the pass: Shift+F10 or `ui.contextMenu` (below the caret), a click on the equation
     // frame's options strip, then the tool host's own request by how it was asked for.
-    let ask = app.canvas.context_request.take().or_else(|| strip_click.map(ContextAsk::AtPointer));
-    let ask = ask.or_else(|| {
-        let request = tool_response.as_ref()?.context?;
+    let ask = app.canvas.context_request.take().or_else(|| context_ask_from(strip_click, tool_response.as_ref()));
+    context_menu::show(app, ui, &out.canvas.response, ask);
+}
+
+/// Resolves a context-menu request from an equation strip click or the page tool host.
+fn context_ask_from(strip_click: Option<Pos2>, tool_response: Option<&ToolHostResponse>) -> Option<ContextAsk> {
+    strip_click.map(ContextAsk::AtPointer).or_else(|| {
+        let request = tool_response?.context?;
         Some(match request.source {
             ContextSource::Key => ContextAsk::AtCaret,
             _ => ContextAsk::AtPointer(request.at),
         })
-    });
-    context_menu::show(app, ui, &out.canvas.response, ask);
+    })
 }
 
 #[cfg(test)]

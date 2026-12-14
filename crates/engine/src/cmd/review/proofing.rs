@@ -1,5 +1,13 @@
 use super::{CmdError, CmdResult, Pos, Selection, Session, StoryRef, Value, json, p, pos_json};
 
+/// Average adult silent reading speed in words per minute (Brysbaert, 2019).
+pub const READING_WPM: usize = 238;
+
+/// Estimated silent reading time in whole minutes (rounded up; `0` for zero words).
+pub fn reading_time_minutes(words: usize) -> usize {
+    if words == 0 { 0 } else { words.div_ceil(READING_WPM) }
+}
+
 pub(super) fn word_count(s: &mut Session, v: &Value) -> CmdResult {
     if let Some(b) = p::bool(v, "includeTextBoxes") {
         s.prefs.count_notes = b;
@@ -32,8 +40,10 @@ pub(super) fn word_count(s: &mut Session, v: &Value) -> CmdResult {
             .sum()
     };
     let pages = s.layout().pages.len();
+    let reading_time = reading_time_minutes(words);
     Ok(json!({
         "pages": pages, "words": words, "characters": chars_no_spaces, "charactersWithSpaces": chars, "paragraphs": paragraphs, "lines": lines,
+        "readingTimeMinutes": reading_time,
         "includeTextBoxes": s.prefs.count_notes,
     }))
 }
@@ -184,4 +194,25 @@ pub(super) fn thesaurus(s: &mut Session, v: &Value) -> CmdResult {
     };
     let syn = T.iter().find(|(w, _)| *w == word).map(|(_, l)| l.to_vec()).unwrap_or_default();
     Ok(json!({"word": word, "synonyms": syn}))
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+    use wordcraft_doc::Document;
+
+    use super::{READING_WPM, reading_time_minutes};
+    use crate::Session;
+
+    #[test]
+    fn reading_time_minutes_rounds_up_and_reports_in_word_count() {
+        assert_eq!(reading_time_minutes(0), 0);
+        assert_eq!(reading_time_minutes(1), 1);
+        assert_eq!(reading_time_minutes(READING_WPM), 1);
+        assert_eq!(reading_time_minutes(READING_WPM + 1), 2);
+
+        let mut s = Session::new(Document::from_text("one two three"));
+        let stats = s.run("review.wordCount", &json!({})).unwrap();
+        assert_eq!(stats["readingTimeMinutes"].as_u64(), Some(1));
+    }
 }

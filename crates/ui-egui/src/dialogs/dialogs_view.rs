@@ -84,13 +84,14 @@ fn settle_zoom(app: &mut WordApp, _: &Context, id: DialogId) -> Settle {
 }
 
 /// The rows of the Word Count dialog: the label and the key of the count in `review.wordCount`'s result.
-const ROWS: [(&str, &str); 6] = [
+const ROWS: [(&str, &str); 7] = [
     ("Pages", "pages"),
     ("Words", "words"),
     ("Characters (no spaces)", "characters"),
     ("Characters (with spaces)", "charactersWithSpaces"),
     ("Paragraphs", "paragraphs"),
     ("Lines", "lines"),
+    ("Reading time (min)", "readingTimeMinutes"),
 ];
 
 /// The Word Count table's columns: the labels, then the counts.

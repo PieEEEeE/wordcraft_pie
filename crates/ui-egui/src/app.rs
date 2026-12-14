@@ -217,11 +217,12 @@ impl WordApp {
     pub fn root_env(&self) -> RootEnv {
         let lang = i18n::Lang::from_pref(&self.ui.language);
         let direction = if lang.rtl() { craft::i18n::Direction::Rtl } else { craft::i18n::Direction::Ltr };
-        let locale = sys_locale::get_locale();
+        static SYSTEM_LOCALE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+        let locale = SYSTEM_LOCALE.get_or_init(sys_locale::get_locale).as_deref();
         #[cfg(windows)]
-        let (ansi, oem) = craft::codepage::windows_code_pages(locale.as_deref());
+        let (ansi, oem) = craft::codepage::windows_code_pages(locale);
         #[cfg(not(windows))]
-        let (ansi, oem) = (1252, wordcraft_engine::cmd::text::oem_code_page(locale.as_deref()));
+        let (ansi, oem) = (1252, wordcraft_engine::cmd::text::oem_code_page(locale));
         let line = self.ui.scroll_speed.wheel_factor();
         #[cfg(not(target_arch = "wasm32"))]
         let point = self.ui.touchpad_scroll_speed.touchpad_factor();
@@ -496,14 +497,14 @@ impl WordApp {
             self.export_error.clear();
         }
         let regions = self.paint_window(ui);
-        if !moved(self) {
+        if !moved(self) && !ctx.will_discard() {
             self.show_overlays(ui, &ctx, &regions);
         }
         // Last in the pass: the Escape that nothing in the window took.
-        if !moved(self) {
+        if !moved(self) && !ctx.will_discard() {
             crate::keys::window_cancel(self, &ctx);
         }
-        if !moved(self) {
+        if !moved(self) && !ctx.will_discard() {
             // Publish settled non-empty selections to the primary selection (#6473).
             crate::system_clipboard::share_selection(self, &ctx);
             self.frame_ms = monotonic_ms() - t0;

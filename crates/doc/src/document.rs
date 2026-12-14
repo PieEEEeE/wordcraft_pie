@@ -4,7 +4,7 @@ use super::error::{DocError, Result};
 use super::parts::{MAX_LINKED_BOXES, NoteSeparators, Part, PartKind, PermRange, TextBody, free_id};
 use super::position::{Path, Pos, StoryRef};
 use super::settings::{CoreProps, CustomProp, Settings};
-use super::text_walk::{TextMode, notes_and_boxes, story_word_count_of, text_of, walk};
+use super::text_walk::{BlockCountCache, TextCounts, TextMode, notes_and_boxes, story_text_counts_cached, story_word_count_of, text_of, walk};
 use std::sync::Arc;
 
 use super::{BTreeMap, CharProps, Document, InlineObject, Paragraph, SectionProps, StyleSheet, Table, edit, numbering, para, section};
@@ -475,9 +475,19 @@ impl Document {
         story_word_count_of(bl, &self.numbering, &self.styles, &mut counters, 0)
     }
 
+    /// Word and character counts of one story, reusing cached per-block counts for unchanged blocks.
+    pub fn story_text_counts_cached(&self, s: StoryRef, cache: &mut BlockCountCache) -> TextCounts {
+        let Some(bl) = self.story(s) else { return TextCounts::default() };
+        let mut counters = numbering::Counters::default();
+        story_text_counts_cached(bl, &self.numbering, &self.styles, &mut counters, cache)
+    }
+
     /// The body, then the text boxes, footnotes and endnotes it shows (nested ones too), in
     /// document order. Headers, footers, comments and stories nothing points at aren't included.
     pub fn counted_stories(&self) -> Vec<StoryRef> {
+        if !self.parts.values().any(|p| matches!(p.kind, PartKind::Footnote | PartKind::Endnote | PartKind::TextBox)) {
+            return vec![StoryRef::Body];
+        }
         self.reachable(vec![StoryRef::Body], &mut notes_and_boxes)
     }
 

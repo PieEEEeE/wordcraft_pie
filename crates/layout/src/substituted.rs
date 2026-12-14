@@ -35,6 +35,14 @@ impl MetricNotices {
     fn entries(self) -> impl Iterator<Item = (&'static str, FaceRef)> {
         CORE_METRIC_FONTS.into_iter().zip(self.0).filter_map(|(core, face)| Some((core, face?)))
     }
+
+    fn is_full(&self) -> bool {
+        self.0.iter().all(Option::is_some)
+    }
+
+    fn adds_to(&self, existing: &Self) -> bool {
+        self.0.iter().zip(existing.0).any(|(theirs, ours)| theirs.is_some() && ours.is_none())
+    }
 }
 
 /// A cluster or label's font reports, using the paragraph's general substitution pairs.
@@ -100,8 +108,14 @@ impl DocLayout {
     pub fn metric_font_notices_on(pages: &[Page]) -> Vec<(&'static str, FaceRef)> {
         let mut notices = MetricNotices::default();
         for page in pages {
+            if notices.is_full() {
+                break;
+            }
             for items in [&page.items, &page.header, &page.footer] {
                 walk_metric_notices(items, &mut notices);
+                if notices.is_full() {
+                    break;
+                }
             }
         }
         let mut pairs: Vec<_> = notices.entries().collect();
@@ -122,8 +136,14 @@ impl DocLayout {
     pub fn substituted_fonts_on(pages: &[Page]) -> Vec<(String, FaceRef)> {
         let mut w = Walk { pairs: HashSet::new(), out: Vec::new() };
         for p in pages {
+            if w.out.len() >= MAX_SUBSTITUTED {
+                break;
+            }
             for items in [&p.items, &p.header, &p.footer] {
                 w.walk(items);
+                if w.out.len() >= MAX_SUBSTITUTED {
+                    break;
+                }
             }
         }
         w.out
@@ -132,8 +152,14 @@ impl DocLayout {
 
 fn walk_metric_notices(items: &[Placed], notices: &mut MetricNotices) {
     for item in items {
+        if notices.is_full() {
+            return;
+        }
         match item {
             Placed::Lines { para, l0, l1, .. } if !para.font_notices.is_empty() => {
+                if !para.font_notices.iter().any(|entry| entry.metric.adds_to(notices)) {
+                    continue;
+                }
                 for (offset, line) in para.lines.get(*l0..*l1).into_iter().flatten().enumerate() {
                     if *l0 + offset == para.label_line()
                         && let Some(label) = &para.label
@@ -145,6 +171,9 @@ fn walk_metric_notices(items: &[Placed], notices: &mut MetricNotices) {
                         if let Some(entry) = table_notices(&para.font_notices, cluster.font_notice) {
                             notices.merge(entry.metric);
                         }
+                    }
+                    if notices.is_full() {
+                        return;
                     }
                 }
             }
@@ -163,8 +192,14 @@ struct Walk<'a> {
 impl<'a> Walk<'a> {
     fn walk(&mut self, items: &'a [Placed]) {
         for it in items {
+            if self.out.len() >= MAX_SUBSTITUTED {
+                return;
+            }
             match it {
                 Placed::Lines { para, l0, l1, .. } if !para.substituted.is_empty() => {
+                    if para.substituted.iter().all(|(font, face)| self.pairs.contains(&(font.as_str(), face.id()))) {
+                        continue;
+                    }
                     for (offset, line) in para.lines.get(*l0..*l1).into_iter().flatten().enumerate() {
                         let mut mask = 0u64;
                         if *l0 + offset == para.label_line()

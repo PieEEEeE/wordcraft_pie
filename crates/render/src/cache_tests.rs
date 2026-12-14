@@ -105,3 +105,33 @@ fn triple_strokes_draw_three_lines() {
     assert_eq!(runs(line(10.0, 2.0, 10.0, 18.0, Stroke::Triple), true), 3, "vertical triple");
     assert_eq!(runs(line(2.0, 10.0, 18.0, 10.0, Stroke::Double), false), 2, "horizontal double");
 }
+
+#[test]
+fn incremental_dirty_band_matches_fresh_full_render() {
+    use super::{LcdOrder, page_cache, render_page};
+    use wordcraft_doc::Pos;
+    use wordcraft_layout::{LayoutCache, LayoutOptions, layout};
+
+    let base_text = (0..18).map(|i| format!("Paragraph {i} with enough words to fill a full body line.")).collect::<Vec<_>>().join("\n");
+    let cases = [
+        RenderOptions::default(),
+        RenderOptions { lcd: Some(LcdOrder::Rgb), baseline_snap: true, ..RenderOptions::default() },
+        RenderOptions { dark: true, text_darkening: 1.0, baseline_snap: true, ..RenderOptions::default() },
+    ];
+    for opts in cases {
+        page_cache::clear();
+        let mut doc = Document::from_text(&base_text);
+        let mut lcache = LayoutCache::new();
+        let l1 = layout(&doc, &mut lcache, &LayoutOptions::default());
+        let first = render_page(&doc, &l1.pages[0], 1.5, &opts);
+        // Edit one paragraph in the middle of the page without moving paragraphs above or below.
+        doc.insert_text(&Pos::body(8, 11), " typed", &Default::default()).unwrap();
+        let l2 = layout(&doc, &mut lcache, &LayoutOptions::default());
+        let incremental = render_page(&doc, &l2.pages[0], 1.5, &opts);
+        assert_ne!(first.pixels, incremental.pixels, "edited paragraph pixels must update");
+        page_cache::clear();
+        let fresh = render_page(&doc, &l2.pages[0], 1.5, &opts);
+        assert_eq!((incremental.width, incremental.height), (fresh.width, fresh.height));
+        assert_eq!(incremental.pixels, fresh.pixels, "dirty-band render must match fresh full render bit-for-bit");
+    }
+}

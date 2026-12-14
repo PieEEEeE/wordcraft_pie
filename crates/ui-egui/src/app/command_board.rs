@@ -128,6 +128,8 @@ pub(crate) struct CommandStatesCache {
     ui_commands: Vec<(&'static str, CommandRef, Option<bool>)>,
     /// `(id, prebuilt CommandRef, last enabled)` for unimplemented Word catalog commands.
     unimplemented: Vec<(&'static str, CommandRef, Option<bool>)>,
+    /// Whether any unimplemented catalog command is a `ui.*` id whose gate can change after initial population.
+    unimplemented_has_ui: bool,
     /// Precomputed `CommandRef` and last enabled state for `ui.dialog {"name": "commands"}`.
     commands_dialog: (CommandRef, Option<bool>),
     /// Translated fallback hint shared by all unimplemented catalog commands.
@@ -144,10 +146,21 @@ impl CommandStatesCache {
             .chain(GATED_UI_COMMANDS.iter().map(|(id, _)| *id))
             .map(|id| (id, CommandRef::new(id), None))
             .collect();
-        let unimplemented = unimplemented_catalog_commands(&registry).map(|(id, ..)| (id, CommandRef::new(id), None)).collect();
+        let unimplemented: Vec<_> = unimplemented_catalog_commands(&registry).map(|(id, ..)| (id, CommandRef::new(id), None)).collect();
+        let unimplemented_has_ui = unimplemented.iter().any(|(id, ..)| id.starts_with("ui."));
         let commands_dialog = (CommandRef::with_params("ui.dialog", json!({"name": "commands"})), None);
         let unavailable_hint = crate::widgets::command_hint("", "", Some("")).map(Arc::from);
-        CommandStatesCache { registry, lang, registered, ui_commands, unimplemented, commands_dialog, unavailable_hint, hints: HashMap::new() }
+        CommandStatesCache {
+            registry,
+            lang,
+            registered,
+            ui_commands,
+            unimplemented,
+            unimplemented_has_ui,
+            commands_dialog,
+            unavailable_hint,
+            hints: HashMap::new(),
+        }
     }
 
     fn matches(&self, registry: &Arc<wordcraft_engine::Registry>, lang: &'static str) -> bool {
@@ -159,12 +172,13 @@ impl CommandStatesCache {
     }
 }
 
-/// Gate check for a command known to live in `app.session.registry` (skips the extra registry lookup).
-fn gate_registered(app: &WordApp, id: &str) -> (bool, Option<&'static str>) {
-    if !app.has_document() && !super::commands::works_without_document(id) {
+/// Gate check for a command whose [`wordcraft_engine::CommandSpec`] is already known
+/// (skips the per-frame registry hash lookup).
+fn gate_spec(app: &WordApp, spec: &wordcraft_engine::CommandSpec) -> (bool, Option<&'static str>) {
+    if !app.has_document() && !super::commands::works_without_document(spec.id) {
         return (false, None);
     }
-    let reason = app.session.why_disabled(id);
+    let reason = app.session.why_disabled_spec(spec);
     (reason.is_none(), reason)
 }
 
@@ -319,8 +333,8 @@ impl WordApp {
         // Re-evaluate every command's gate without allocating on idle frames. A fresh cache has
         // `None` in every `last` slot, so the same compare pass collects every entry for it.
         let mut reg_changes: Vec<(usize, bool, Option<&'static str>)> = Vec::new();
-        for (i, &(id, _, _, _, last)) in cache.registered.iter().enumerate() {
-            let current = gate_registered(self, id);
+        for (i, (spec, &(_, _, _, _, last))) in cache.registry.all().iter().zip(cache.registered.iter()).enumerate() {
+            let current = gate_spec(self, spec);
             if last != Some(current) {
                 reg_changes.push((i, current.0, current.1));
             }
@@ -333,10 +347,12 @@ impl WordApp {
             }
         }
         let mut unimpl_changes: Vec<(usize, bool)> = Vec::new();
-        for (i, &(id, _, last)) in cache.unimplemented.iter().enumerate() {
-            let enabled = command_enabled(self, id);
-            if last != Some(enabled) {
-                unimpl_changes.push((i, enabled));
+        if fresh_cache || cache.unimplemented_has_ui {
+            for (i, &(id, _, last)) in cache.unimplemented.iter().enumerate() {
+                let enabled = command_enabled(self, id);
+                if last != Some(enabled) {
+                    unimpl_changes.push((i, enabled));
+                }
             }
         }
         let dialog_enabled = command_enabled(self, "ui.dialog");
