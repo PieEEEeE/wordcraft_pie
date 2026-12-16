@@ -110,7 +110,7 @@ impl std::fmt::Write for HashFmt<'_> {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct PageEnvKey {
-    page_number: usize,
+    page_number: u32,
     page_w_bits: u32,
     page_h_bits: u32,
     body_bits: [u32; 4],

@@ -203,7 +203,7 @@ fn para_overhang(pl: &ParaLayout) -> f32 {
 fn placed_overlaps_y(doc: &Document, it: &Placed, (y0, y1): (f32, f32)) -> bool {
     match it {
         Placed::Fill { rect, .. } => rect.bottom() >= y0 && rect.y <= y1,
-        Placed::Rule { y0: ry0, y1: ry1, border } => {
+        Placed::Rule { y0: ry0, y1: ry1, border, .. } => {
             let pad = rule_width(border) * 3.0 + 4.0;
             ry0.max(*ry1) + pad >= y0 && ry0.min(*ry1) - pad <= y1
         }
