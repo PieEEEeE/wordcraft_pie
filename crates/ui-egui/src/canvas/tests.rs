@@ -3704,6 +3704,55 @@ fn word_pages_renders_the_caret_page_in_the_pass() {
     app.canvas.page_keys = other.into_keys();
 }
 
+#[test]
+fn typing_patches_caret_page_texture_in_place() {
+    use craft::ui::primitives::textures::{TextureStatistics, TextureStoreOptions, ThumbnailOptions, Thumbnails, texture_side};
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    let last_stats = Rc::new(Cell::new(TextureStatistics::default()));
+    let capture = Rc::clone(&last_stats);
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Hello world")), Default::default());
+    a.run("caret.docEnd", json!({})).unwrap();
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
+        move |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+            if !ctx.will_discard()
+                && let Some(owner) = app.canvas.shown.canvas
+            {
+                let opts = ThumbnailOptions::new().max_side(texture_side(&ctx)).store(TextureStoreOptions::pages());
+                let thumbs = Thumbnails::<usize>::in_context(&ctx, super::source::page_pictures_salt(owner), opts);
+                capture.set(thumbs.cache().statistics(&ctx));
+            }
+        },
+        a,
+    );
+    let ctx = h.ctx.clone();
+    h.state_mut().canvas.focus_page(&ctx);
+    for _ in 0..6 {
+        h.app_frame();
+    }
+    assert!(h.state().canvas.page_cache_sync.is_some(), "initial render records the caret page sync state");
+    let full_bytes = last_stats.get().bytes;
+    assert!(full_bytes > 0, "the page texture is resident in the store");
+
+    h.event(egui::Event::Text("!".into()));
+    h.app_frame();
+
+    assert_eq!(h.state().session.doc.plain_text(StoryRef::Body), "Hello world!", "typing updated the document");
+    let stats = last_stats.get();
+    assert_eq!(stats.uploads, 1, "typing should perform a single texture update");
+    assert!(stats.upload_bytes > 0, "typing uploaded updated pixels");
+    assert!(
+        stats.upload_bytes < full_bytes / 2,
+        "typing should upload only the dirty strip ({} B) instead of the full page ({} B)",
+        stats.upload_bytes,
+        full_bytes
+    );
+}
+
 /// #5602: clicking a picture that is partly off the window's edge, or taller than a small
 /// window, selects it without scrolling the view (the selection used to be followed like a
 /// caret).

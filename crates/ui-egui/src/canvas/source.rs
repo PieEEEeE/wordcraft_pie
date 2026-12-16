@@ -1,16 +1,20 @@
 //! The document's pages as the page view's source: sizes from the layout, pictures rendered by the raster
 //! renderer and versioned by what the pages show.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use craft::behavior::kurbo::Size;
 use craft::pages::ui::PageSource;
-use craft::ui::primitives::textures::{LoadedPicture, MAX_TEXTURE, Revision, ThumbRender, ThumbRequest, ThumbSource};
+use craft::ui::primitives::textures::{
+    LoadedPicture, MAX_TEXTURE, Revision, TextureState, TextureStoreOptions, ThumbRender, ThumbRequest, ThumbSource, ThumbnailOptions, Thumbnails,
+    texture_side,
+};
 use wordcraft_doc::{Document, Pos};
 use wordcraft_layout::DocLayout;
+use wordcraft_render::RenderPatch;
 
 use super::WordApp;
 use super::pages::{PageKeys, lcd_for, page_render_options, page_shows, picture_pixels, raster_scale, view_key};
@@ -18,6 +22,23 @@ use super::pages::{PageKeys, lcd_for, page_render_options, page_shows, picture_p
 /// A page dimension (points) safe to lay out: finite, at least 1 pt, at most `cap`.
 fn dim(v: f32, cap: f32) -> f64 {
     f64::from(if v.is_finite() { v.clamp(1.0, cap) } else { 72.0 })
+}
+
+/// The salt `PageView` stores its page pictures under for canvas `owner` (`out.canvas.response.id`).
+pub(super) fn page_pictures_salt(owner: egui::Id) -> egui::Id {
+    craft::ui::runtime::memory::sub(owner, "body").with("pictures")
+}
+
+/// Synchronized state between `PageView`'s texture store and `wordcraft_render`'s page cache for
+/// the caret page, capturing the exact `side`, `ppp` and `view_scale` that `PageView` requested.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PageCacheSync {
+    page: usize,
+    side: u32,
+    ppp_bits: u32,
+    view_scale_bits: u32,
+    revision: Revision,
+    cache_gen: u64,
 }
 
 /// The pages of one pass's layout. It owns what it reads (the page view holds it while the body edits the app), so
@@ -44,18 +65,19 @@ pub(super) struct WordPages {
     /// The page that holds the caret. Its pictures (the whole page and the part in view) are rendered in the pass that
     /// asks for them, so a typed letter shows in the frame of its key, up to `SYNC_PIXELS`; every other page renders on a worker.
     caret_page: Option<usize>,
+    /// Sync record updated when the caret's page renders synchronously in this pass, so the next
+    /// keystroke can patch its GPU texture in place.
+    rendered_sync: Cell<Option<PageCacheSync>>,
 }
 
 /// The page view asks for pictures whose longest side is a multiple of this many pixels
 /// (`ThumbRequest::side`).
 const SIDE_STEP: u32 = 16;
 
-/// The most pixels a caret-page picture may have and still render in the pass: enough for a Letter or A4 page at
-/// 100 % on a 2x display (about 3.5 Mpx; at the measured 3-5 ms per 0.9 Mpx, up to about 20 ms in the pass, no
-/// later than the same picture from a worker). A larger picture (zoom above about 107 % on a 2x display) renders on
-/// a worker; zoomed past the texture side, the part in view usually fits and the whole page does not.
-// lean: fixed pixel budget; time renders and adapt it if machines differ widely.
-const SYNC_PIXELS: f32 = 4.0e6;
+/// The most pixels a caret-page picture may have and still render synchronously in the pass.
+/// Raised to 8 Mpx so HiDPI displays and zoomed views (e.g. 150% DPI + Page Width) still paint
+/// typed text in the keystroke's own frame instead of deferring to a background worker.
+const SYNC_PIXELS: f32 = 8.0e6;
 
 impl WordPages {
     /// The source of `layout` for this pass. The page fingerprints move out of the app for the pass; give them back
@@ -95,7 +117,20 @@ impl WordPages {
             }
         };
         let keys = RefCell::new(std::mem::take(&mut app.canvas.page_keys));
-        WordPages { doc, layout: layout.clone(), keys, view, options, hidden, view_scale, placed, smoothing, screen_text, caret_page }
+        WordPages {
+            doc,
+            layout: layout.clone(),
+            keys,
+            view,
+            options,
+            hidden,
+            view_scale,
+            placed,
+            smoothing,
+            screen_text,
+            caret_page,
+            rendered_sync: Cell::new(None),
+        }
     }
 
     /// The pass's document snapshot, shared with the accessibility describer so the pass holds one copy.
@@ -106,6 +141,80 @@ impl WordPages {
     /// The page fingerprints, to put back into the canvas state.
     pub(super) fn into_keys(self) -> PageKeys {
         self.keys.into_inner()
+    }
+
+    /// The page fingerprints and any synchronous caret-page cache generation recorded this pass.
+    pub(super) fn into_keys_and_sync(self) -> (PageKeys, Option<PageCacheSync>) {
+        (self.keys.into_inner(), self.rendered_sync.into_inner())
+    }
+
+    /// The composite revision `Thumbnails::resolve` computes for a whole-page request.
+    fn store_revision(&self, index: usize, request: &ThumbRequest) -> Revision {
+        let region: Option<[u32; 4]> = request.region.map(|r| [r.min.x.to_bits(), r.min.y.to_bits(), r.max.x.to_bits(), r.max.y.to_bits()]);
+        Revision::of(&(self.revision(&index, request), request.side, region))
+    }
+
+    /// Updates the caret page's existing GPU texture in place with only the dirty horizontal strip
+    /// when `synced` matches both the texture store and `wordcraft_render`'s page cache. Returns
+    /// the updated [`PageCacheSync`] when a patch or full upload was applied.
+    pub(super) fn try_patch_caret_page(&self, ctx: &egui::Context, owner: egui::Id, synced: Option<PageCacheSync>) -> Option<PageCacheSync> {
+        let index = self.caret_page?;
+        let view_scale = self.view_scale?;
+        let sync = synced?;
+        let ppp = ctx.pixels_per_point();
+        if sync.page != index || sync.ppp_bits != ppp.to_bits() || sync.view_scale_bits != view_scale.to_bits() {
+            return None;
+        }
+        let page = self.layout.pages.get(index)?;
+        let max_side = texture_side(ctx);
+        let mut request = ThumbRequest::exact(1.0, ppp);
+        request.side = sync.side.min((max_side / SIDE_STEP * SIDE_STEP).max(SIDE_STEP));
+        let new_rev = self.store_revision(index, &request);
+        if new_rev == sync.revision {
+            return None;
+        }
+        let options = ThumbnailOptions::new().max_side(max_side).store(TextureStoreOptions::pages());
+        let thumbs = Thumbnails::<usize>::in_context(ctx, page_pictures_salt(owner), options);
+        let TextureState::Ready(existing) = thumbs.cache().state(ctx, &index, sync.revision) else {
+            return None;
+        };
+        let RasterPlan { whole, area, scale, pixels, options } = self.plan(index, &request)?;
+        let (target_w, target_h) = if let Some((w, h)) = pixels {
+            (w, h)
+        } else if whole {
+            (
+                ((page.w * scale).ceil() as u32).clamp(1, wordcraft_render::MAX_SIDE),
+                ((page.h.min(1e6) * scale).ceil() as u32).clamp(1, wordcraft_render::MAX_SIDE),
+            )
+        } else {
+            (
+                ((area.w * scale).ceil() as u32).clamp(1, wordcraft_render::MAX_SIDE),
+                ((area.h * scale).ceil() as u32).clamp(1, wordcraft_render::MAX_SIDE),
+            )
+        };
+        if existing.size.width != target_w || existing.size.height != target_h {
+            return None;
+        }
+        let patch = if let Some((w, h)) = pixels {
+            wordcraft_render::render_area_to_patch(&self.doc, page, area, (w, h), &options, sync.cache_gen)
+        } else if whole {
+            wordcraft_render::render_page_patch(&self.doc, page, scale, &options, sync.cache_gen)
+        } else {
+            wordcraft_render::render_area_patch(&self.doc, page, area, scale, &options, sync.cache_gen)
+        };
+        match patch {
+            RenderPatch::Strip { y, rendered, generation } => {
+                let img = egui::ColorImage::from_rgba_premultiplied([rendered.width as usize, rendered.height as usize], &rendered.pixels);
+                thumbs.cache().put_region(ctx, &index, new_rev, [0, y], img)?;
+                Some(PageCacheSync { revision: new_rev, cache_gen: generation, ..sync })
+            }
+            RenderPatch::Full { rendered, generation } if (rendered.width as f32) * (rendered.height as f32) <= SYNC_PIXELS => {
+                let img = egui::ColorImage::from_rgba_premultiplied([rendered.width as usize, rendered.height as usize], &rendered.pixels);
+                thumbs.cache().put(ctx, index, new_rev, img);
+                generation.map(|cache_gen| PageCacheSync { revision: new_rev, cache_gen, ..sync })
+            }
+            RenderPatch::Hit { .. } | RenderPatch::Full { .. } => None,
+        }
     }
 }
 
@@ -178,8 +287,33 @@ impl ThumbSource<usize> for WordPages {
         let index = *page;
         let Some(RasterPlan { whole, area, scale, pixels, options }) = self.plan(index, request) else { return ThumbRender::Blank };
         let (doc, layout) = (Arc::clone(&self.doc), Arc::clone(&self.layout));
-        // The caret's page renders in the pass that asks for it, so a typed letter shows in the frame of its key,
-        // when it is small enough (`SYNC_PIXELS`); everything else renders on a worker.
+        let (w, h) = pixels.map_or((area.w * scale, area.h * scale), |(w, h)| (w as f32, h as f32));
+        if self.caret_page == Some(index) && w * h <= SYNC_PIXELS {
+            let Some(page_data) = layout.pages.get(index) else { return ThumbRender::Blank };
+            let (img, generation) = if let Some((w, h)) = pixels {
+                wordcraft_render::render_area_to_with_gen(&doc, page_data, area, w, h, &options)
+            } else if whole {
+                wordcraft_render::render_page_with_gen(&doc, page_data, scale, &options)
+            } else {
+                wordcraft_render::render_area_with_gen(&doc, page_data, area, scale, &options)
+            };
+            if whole
+                && let Some(cache_gen) = generation
+                && let Some(view_scale) = self.view_scale
+            {
+                self.rendered_sync.set(Some(PageCacheSync {
+                    page: index,
+                    side: request.side,
+                    ppp_bits: request.pixels_per_point.to_bits(),
+                    view_scale_bits: view_scale.to_bits(),
+                    revision: self.store_revision(index, request),
+                    cache_gen,
+                }));
+            }
+            // Both are premultiplied RGBA8, so the pixels go across as they are.
+            let color_img = egui::ColorImage::from_rgba_premultiplied([img.width as usize, img.height as usize], &img.pixels);
+            return ThumbRender::Ready(color_img);
+        }
         let draw = move || -> Option<egui::ColorImage> {
             let page = layout.pages.get(index)?;
             let img = if let Some((w, h)) = pixels {
@@ -192,10 +326,6 @@ impl ThumbSource<usize> for WordPages {
             // Both are premultiplied RGBA8, so the pixels go across as they are.
             Some(egui::ColorImage::from_rgba_premultiplied([img.width as usize, img.height as usize], &img.pixels))
         };
-        let (w, h) = pixels.map_or((area.w * scale, area.h * scale), |(w, h)| (w as f32, h as f32));
-        if self.caret_page == Some(index) && w * h <= SYNC_PIXELS {
-            return draw().map_or(ThumbRender::Blank, ThumbRender::Ready);
-        }
         ThumbRender::Later(Box::new(move |_cancel| Ok(draw().map_or(LoadedPicture::Blank, LoadedPicture::Image))))
     }
 }

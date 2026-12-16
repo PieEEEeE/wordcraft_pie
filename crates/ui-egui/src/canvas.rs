@@ -155,6 +155,9 @@ pub struct CanvasState {
     pub(crate) turning: Option<crate::objects::Turning>,
     /// Page content fingerprints of the current layout, for the page revision.
     pub(crate) page_keys: PageKeys,
+    /// Last synchronously rendered/patched caret page sync token used to guard in-place GPU
+    /// strip uploads (`TextureStore::put_region`).
+    pub(crate) page_cache_sync: Option<source::PageCacheSync>,
     /// Cached `(body.y, body.bottom)` pairs for `PageView::bodies`, keyed by the `DocLayout` instance.
     pub(crate) page_bodies: Option<(std::sync::Weak<DocLayout>, std::rc::Rc<Vec<(f64, f64)>>)>,
     /// The caret colour last worked out and the key of the place it was worked out for, so a blink doesn't rebuild the
@@ -462,6 +465,7 @@ impl Default for CanvasState {
             frame_held: false,
             turning: None,
             page_keys: PageKeys::default(),
+            page_cache_sync: None,
             page_bodies: None,
             caret_bg: None,
             markup_facts: Cell::new(None),
@@ -857,6 +861,33 @@ pub fn show(app: &mut WordApp, ui: &mut Ui) {
     }
 }
 
+/// Patches the caret page's existing GPU texture in place with the dirty strip when possible.
+fn patch_caret_page(app: &mut WordApp, ctx: &egui::Context, source: &source::WordPages) {
+    if !ctx.will_discard()
+        && let Some(owner) = app.canvas.shown.canvas
+        && let Some(synced) = source.try_patch_caret_page(ctx, owner, app.canvas.page_cache_sync)
+    {
+        app.canvas.page_cache_sync = Some(synced);
+    }
+}
+
+/// Applies pending caret-follow scroll adjustments to `state` and schedules a repaint when settled.
+fn apply_scroll_fix(ctx: &egui::Context, state: &mut PageViewState, fix: ScrollFix) {
+    if fix.delta != (0.0, 0.0) {
+        state.offset.0 += fix.delta.0;
+        state.offset.1 += fix.delta.1;
+        if !ctx.will_discard() {
+            ctx.request_repaint();
+        }
+    }
+    if let Some(go) = fix.go_to {
+        state.go_to = Some(GoTo::Top { page: go.0, fraction: go.1 });
+        if !ctx.will_discard() {
+            ctx.request_repaint();
+        }
+    }
+}
+
 /// The page view and everything shown over it.
 fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rect) {
     // The document's layout the pages are drawn from: the pass's keys and press run inside the page view, after the
@@ -900,6 +931,7 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
         LayoutOptions { markup: f64::from(markup_width(app)), min_columns: if app.session.view.multi_page { 2 } else { 1 }, ..LayoutOptions::WORD };
     let paper = DataColor::new(paper_color(app));
     let source = source::WordPages::new(app, layout, dim_body, hidden, Some(scale as f32), caret.as_ref().map(|c| c.page));
+    patch_caret_page(app, ui.ctx(), &source);
     // The describer owns its snapshot, as the source does, so the page view can hold it while the body edits the app.
     let described = preview_sel(app).unwrap_or(app.session.sel_ends()).clone();
     let describer = crate::a11y::DocumentDescriber::new(source.doc(), layout.clone(), (described.anchor.clone(), described.focus.clone()));
@@ -968,7 +1000,9 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
                     ui.ctx().request_discard("the page's input changed the document");
                 }
                 let discarding = ui.ctx().will_discard();
-                if !discarding {
+                if discarding {
+                    caret::report_only(app, ui, pass, body);
+                } else {
                     caret::paint_caret(app, ui, pass, body, Env::of(ui).motion.mode);
                 }
                 // This pass's keys and press have moved the caret: follow it, not the one from before the pass.
@@ -1017,7 +1051,11 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
             }
         });
     let caret = caret_after.or(caret);
-    app.canvas.page_keys = source.into_keys();
+    let (page_keys, sync_update) = source.into_keys_and_sync();
+    app.canvas.page_keys = page_keys;
+    if let Some(synced) = sync_update {
+        app.canvas.page_cache_sync = Some(synced);
+    }
     let side = out.spacing.side as f32;
     if side.is_finite() {
         let side = side.max(0.0);
@@ -1066,15 +1104,7 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
 
     // The scroll position the body asked for takes effect on the state the pass stored.
     let moved_by_user = state.offset.1 - started_at;
-    if fix.delta != (0.0, 0.0) {
-        state.offset.0 += fix.delta.0;
-        state.offset.1 += fix.delta.1;
-        ui.ctx().request_repaint();
-    }
-    if let Some(go) = fix.go_to {
-        state.go_to = Some(GoTo::Top { page: go.0, fraction: go.1 });
-        ui.ctx().request_repaint();
-    }
+    apply_scroll_fix(ui.ctx(), &mut state, fix);
     // Dragging a selection past the view's edge scrolls on.
     if let Some(step) = tool_response.as_ref().and_then(|r| r.scroll)
         && let Some(view) = body_view

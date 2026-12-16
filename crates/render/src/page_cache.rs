@@ -28,10 +28,10 @@ use crate::{LcdOrder, RenderOptions, is_upright, widened};
 
 /// Maximum cached pages held across renders.
 const MAX_CACHED_PAGES: usize = 4;
-/// Maximum total pixel bytes kept in the page raster cache (48 MB).
-const MAX_CACHE_BYTES: usize = 48 * 1024 * 1024;
-/// Maximum single-page pixel bytes eligible for caching (24 MB, ~6 Mpx).
-const MAX_ENTRY_BYTES: usize = 24 * 1024 * 1024;
+/// Maximum total pixel bytes kept in the page raster cache (96 MB).
+const MAX_CACHE_BYTES: usize = 96 * 1024 * 1024;
+/// Maximum single-page pixel bytes eligible for caching (48 MB, ~12 Mpx).
+const MAX_ENTRY_BYTES: usize = 48 * 1024 * 1024;
 /// Maximum widened-outline entries kept globally for macOS stem darkening.
 const MAX_WIDENED_CACHE: usize = 8_192;
 
@@ -95,6 +95,31 @@ impl GlyphOutlines {
         };
         self.widened.insert(key, Arc::clone(&p));
         p
+    }
+
+    pub(crate) fn outline_cached(&self, db: &FontDb, face: &FaceRef, gid: u32) -> Arc<BezPath> {
+        if let Some(p) = self.plain.get(&(face.id(), gid)) {
+            return Arc::clone(p);
+        }
+        db.outline(face, gid)
+    }
+
+    pub(crate) fn hinted_outline_cached(&self, db: &FontDb, face: &FaceRef, gid: u32, ppem: f32) -> Option<Arc<BezPath>> {
+        if let Some(p) = self.hinted.get(&(face.id(), gid, ppem.to_bits())) {
+            return p.clone();
+        }
+        db.hinted_outline(face, gid, ppem)
+    }
+
+    pub(crate) fn widened_outline_cached(&self, face_id: u32, gid: u32, hint_ppem_bits: u32, d: f64, base: &BezPath) -> Arc<BezPath> {
+        let key = (face_id, gid, hint_ppem_bits, d.to_bits());
+        if let Some(p) = self.widened.get(&key) {
+            return Arc::clone(p);
+        }
+        if let Some(p) = lock(widened_cache()).get(&key).cloned() {
+            return p;
+        }
+        Arc::new(widened(base, d))
     }
 }
 
@@ -439,10 +464,10 @@ impl PageCache {
         }
     }
 
-    fn store(&mut self, key: PageEnvKey, stamps: PageStamps, pixels: Vec<u8>) {
+    fn store(&mut self, key: PageEnvKey, stamps: PageStamps, pixels: Vec<u8>) -> Option<u64> {
         let size = pixels.len();
         if size > MAX_ENTRY_BYTES {
-            return;
+            return None;
         }
         if let Some(pos) = self.entries.iter().position(|e| e.key == key) {
             let old = self.entries.swap_remove(pos);
@@ -453,6 +478,7 @@ impl PageCache {
         let generation = self.next_generation();
         self.bytes = self.bytes.saturating_add(size);
         self.entries.push(CachedPage { key, stamps, pixels, generation, last_used });
+        Some(generation)
     }
 }
 
@@ -463,7 +489,14 @@ fn page_cache() -> &'static Mutex<PageCache> {
 
 pub(crate) enum RenderPlan {
     Uncached,
-    Hit(Vec<u8>),
+    Hit { pixels: Vec<u8>, generation: u64 },
+    Strip { key: PageEnvKey, base_gen: u64, stamps: PageStamps, py0: u16, py1: u16 },
+    Full { key: PageEnvKey, stamps: PageStamps },
+}
+
+pub(crate) enum PatchPlan {
+    Uncached,
+    Hit(u64),
     Strip { key: PageEnvKey, base_gen: u64, stamps: PageStamps, py0: u16, py1: u16 },
     Full { key: PageEnvKey, stamps: PageStamps },
 }
@@ -476,6 +509,21 @@ fn eligible(doc: &Document, (w, h): (u16, u16), view: Affine, opts: &RenderOptio
         && opts.display.hide_object.is_none()
         && doc.settings.watermark.is_none()
         && (opts.read_paper.is_some() || doc.settings.page_picture.is_none())
+}
+
+fn band_rows(y0_pt: f32, y1_pt: f32, h: u16, view: Affine) -> Option<(u16, u16)> {
+    let [_, _, _, d, _, ty] = view.as_coeffs();
+    let raw0 = ((f64::from(y0_pt) * d + ty).floor() as i64).clamp(0, i64::from(h)) as u16;
+    let raw1 = ((f64::from(y1_pt) * d + ty).ceil() as i64).clamp(0, i64::from(h)) as u16;
+    let py0 = raw0 & !3;
+    let py1 = raw1.saturating_add(3).min(h);
+    let py1 = if py1 == h { h } else { py1 & !3 };
+    if py1 <= py0 {
+        return Some((0, 0));
+    }
+    let strip_h = py1 - py0;
+    // If more than 75% of the page is dirty, a full render avoids strip blit overhead.
+    if u32::from(strip_h) * 4 > u32::from(h) * 3 { None } else { Some((py0, py1)) }
 }
 
 /// Inspect the cache for this page render and return whether it can be served from cache,
@@ -499,40 +547,81 @@ pub(crate) fn plan(doc: &Document, page: &Page, (w, h): (u16, u16), view: Affine
             let now = cache.touch();
             if let Some(entry) = cache.entries.get_mut(idx) {
                 entry.last_used = now;
-                return RenderPlan::Hit(entry.pixels.clone());
+                return RenderPlan::Hit { pixels: entry.pixels.clone(), generation: entry.generation };
             }
             RenderPlan::Full { key, stamps }
         }
-        Diff::Band(y0_pt, y1_pt) => {
-            let [_, _, _, d, _, ty] = view.as_coeffs();
-            let raw0 = ((f64::from(y0_pt) * d + ty).floor() as i64).clamp(0, i64::from(h)) as u16;
-            let raw1 = ((f64::from(y1_pt) * d + ty).ceil() as i64).clamp(0, i64::from(h)) as u16;
-            let py0 = raw0 & !3;
-            let py1 = raw1.saturating_add(3).min(h);
-            let py1 = if py1 == h { h } else { py1 & !3 };
-            if py1 <= py0 {
+        Diff::Band(y0_pt, y1_pt) => match band_rows(y0_pt, y1_pt, h, view) {
+            Some((0, 0)) => {
                 let now = cache.touch();
                 if let Some(entry) = cache.entries.get_mut(idx) {
                     entry.last_used = now;
-                    return RenderPlan::Hit(entry.pixels.clone());
+                    return RenderPlan::Hit { pixels: entry.pixels.clone(), generation: entry.generation };
                 }
-                return RenderPlan::Full { key, stamps };
+                RenderPlan::Full { key, stamps }
             }
-            let strip_h = py1 - py0;
-            // If more than 75% of the page is dirty, a full render avoids strip blit overhead.
-            if u32::from(strip_h) * 4 > u32::from(h) * 3 {
-                return RenderPlan::Full { key, stamps };
+            Some((py0, py1)) => {
+                let base_gen = cache.entries.get(idx).map_or(0, |e| e.generation);
+                RenderPlan::Strip { key, base_gen, stamps, py0, py1 }
             }
-            let base_gen = cache.entries.get(idx).map_or(0, |e| e.generation);
-            RenderPlan::Strip { key, base_gen, stamps, py0, py1 }
-        }
+            None => RenderPlan::Full { key, stamps },
+        },
         Diff::Full => RenderPlan::Full { key, stamps },
     }
 }
 
-/// Blit a freshly rendered vertical strip `py0..py1` into the matching cached page buffer.
-/// Returns `Err(stamps)` if the base entry was evicted or superseded concurrently.
-pub(crate) fn apply_strip(key: &PageEnvKey, base_gen: u64, stamps: PageStamps, py0: u16, py1: u16, strip: &[u8]) -> Result<Vec<u8>, PageStamps> {
+/// Like [`plan`], but avoids cloning full-page pixels on a hit and only permits a strip patch
+/// when the cached base entry matches `expected_base_gen` (guaranteeing the caller's GPU texture
+/// holds the exact same base pixels).
+pub(crate) fn plan_patch(doc: &Document, page: &Page, (w, h): (u16, u16), view: Affine, opts: &RenderOptions, expected_base_gen: u64) -> PatchPlan {
+    if !eligible(doc, (w, h), view, opts) {
+        return PatchPlan::Uncached;
+    }
+    let key = env_key(doc, page, (w, h), view, opts);
+    let stamps = stamp_page(doc, page);
+    let mut cache = lock(page_cache());
+    let Some(idx) = cache.entries.iter().position(|e| e.key == key && e.generation == expected_base_gen) else {
+        return PatchPlan::Full { key, stamps };
+    };
+    let diff = match cache.entries.get(idx) {
+        Some(entry) => diff_page(&entry.stamps, &stamps),
+        None => return PatchPlan::Full { key, stamps },
+    };
+    match diff {
+        Diff::Identical => {
+            let now = cache.touch();
+            if let Some(entry) = cache.entries.get_mut(idx) {
+                entry.last_used = now;
+                return PatchPlan::Hit(entry.generation);
+            }
+            PatchPlan::Full { key, stamps }
+        }
+        Diff::Band(y0_pt, y1_pt) => match band_rows(y0_pt, y1_pt, h, view) {
+            Some((0, 0)) => {
+                let now = cache.touch();
+                if let Some(entry) = cache.entries.get_mut(idx) {
+                    entry.last_used = now;
+                    return PatchPlan::Hit(entry.generation);
+                }
+                PatchPlan::Full { key, stamps }
+            }
+            Some((py0, py1)) => PatchPlan::Strip { key, base_gen: expected_base_gen, stamps, py0, py1 },
+            None => PatchPlan::Full { key, stamps },
+        },
+        Diff::Full => PatchPlan::Full { key, stamps },
+    }
+}
+
+/// Blit a freshly rendered vertical strip `py0..py1` into the matching cached page buffer,
+/// returning `(full_pixels, new_generation)` for callers that need the whole image.
+pub(crate) fn apply_strip(
+    key: &PageEnvKey,
+    base_gen: u64,
+    stamps: PageStamps,
+    py0: u16,
+    py1: u16,
+    strip: &[u8],
+) -> Result<(Vec<u8>, u64), PageStamps> {
     let mut cache = lock(page_cache());
     let Some(idx) = cache.entries.iter().position(|e| e.key == *key && e.generation == base_gen) else {
         return Err(stamps);
@@ -555,12 +644,40 @@ pub(crate) fn apply_strip(key: &PageEnvKey, base_gen: u64, stamps: PageStamps, p
     entry.stamps = stamps;
     entry.generation = next_gen;
     entry.last_used = now;
-    Ok(entry.pixels.clone())
+    Ok((entry.pixels.clone(), next_gen))
 }
 
-/// Store a freshly completed full-page raster in the cache.
-pub(crate) fn store_full(key: PageEnvKey, stamps: PageStamps, pixels: Vec<u8>) {
-    lock(page_cache()).store(key, stamps, pixels);
+/// Blit a freshly rendered vertical strip `py0..py1` into the matching cached page buffer in place
+/// without cloning the full-page pixel buffer. Returns the updated generation on success.
+pub(crate) fn apply_strip_in_place(key: &PageEnvKey, base_gen: u64, stamps: PageStamps, py0: u16, py1: u16, strip: &[u8]) -> Result<u64, PageStamps> {
+    let mut cache = lock(page_cache());
+    let Some(idx) = cache.entries.iter().position(|e| e.key == *key && e.generation == base_gen) else {
+        return Err(stamps);
+    };
+    let row_bytes = usize::from(key.w).saturating_mul(4);
+    let start = usize::from(py0).saturating_mul(row_bytes);
+    let end = usize::from(py1).saturating_mul(row_bytes);
+    let now = cache.touch();
+    let next_gen = cache.next_generation();
+    let Some(entry) = cache.entries.get_mut(idx) else {
+        return Err(stamps);
+    };
+    let Some(dst) = entry.pixels.get_mut(start..end) else {
+        return Err(stamps);
+    };
+    if dst.len() != strip.len() {
+        return Err(stamps);
+    }
+    dst.copy_from_slice(strip);
+    entry.stamps = stamps;
+    entry.generation = next_gen;
+    entry.last_used = now;
+    Ok(next_gen)
+}
+
+/// Store a freshly completed full-page raster in the cache, returning its generation if cached.
+pub(crate) fn store_full(key: PageEnvKey, stamps: PageStamps, pixels: Vec<u8>) -> Option<u64> {
+    lock(page_cache()).store(key, stamps, pixels)
 }
 
 #[cfg(test)]

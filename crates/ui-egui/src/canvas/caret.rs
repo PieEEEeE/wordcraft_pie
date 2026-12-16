@@ -140,6 +140,15 @@ fn step(app: &mut WordApp, request: LookRequest) -> Look {
     l
 }
 
+/// Reports the editor's updated caret and surroundings to the input method on a discarded typing
+/// pass without painting `CaretMarks` or stepping `CaretGlide`.
+pub(crate) fn report_only(app: &mut WordApp, ui: &Ui, pass: &ToolPass, body: &PageBody<'_>) {
+    let ctx = ui.ctx().clone();
+    let doc = app.session.layout();
+    let Some(pl) = place(app, &doc, body.pages) else { return };
+    crate::keys::report_editor(app, pass, &ctx, report_rect(pl.bar));
+}
+
 /// Paints the caret, its glide and fade, and the composition, over the pages of `body`; reports
 /// the editor to the input method with this pass's final caret.
 pub(crate) fn paint_caret(app: &mut WordApp, ui: &mut Ui, pass: &ToolPass, body: &PageBody<'_>, motion: MotionMode) {

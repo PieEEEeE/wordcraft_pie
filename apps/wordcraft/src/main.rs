@@ -804,6 +804,9 @@ fn main() -> eframe::Result {
     if let Some(icon) = app_icon() {
         options.viewport = options.viewport.with_icon(icon);
     }
+    // Low-latency presentation (desired_maximum_frame_latency = 1) minimizes keystroke-to-photon
+    // swapchain buffering on Windows DX12 and other backends.
+    options.wgpu_options.surface = eframe::egui_wgpu::SurfaceConfig::LOW_LATENCY;
     // Before eframe creates the wgpu instance: the backends, power preference, shader compiler and
     // the GPU that drives the screen (#603, #2652, #5199).
     if let eframe::egui_wgpu::WgpuSetup::CreateNew(setup) = &mut options.wgpu_options.wgpu_setup {

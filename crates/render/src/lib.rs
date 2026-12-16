@@ -309,12 +309,56 @@ impl Default for RenderOptions {
     }
 }
 
-/// Render a whole page at `scale` pixels per point.
-pub fn render_page(doc: &Document, page: &Page, scale: f32, opts: &RenderOptions) -> Rendered {
+/// Result of an incremental page render intended for in-place GPU texture patching.
+pub enum RenderPatch {
+    /// Cached page pixels are already up to date at `generation`.
+    Hit { generation: u64 },
+    /// Only the horizontal strip starting at pixel row `y` changed; callers whose GPU texture
+    /// matches `expected_base_gen` can upload just `rendered` at `[0, y]` instead of the full page.
+    Strip { y: u32, rendered: Rendered, generation: u64 },
+    /// Full-page raster (first render, cache mismatch, >75% dirty, or uncacheable).
+    Full { rendered: Rendered, generation: Option<u64> },
+}
+
+fn page_geometry(page: &Page, scale: f32) -> (u32, u32, Affine) {
     let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
     let w = ((page.w * scale).ceil() as u32).clamp(1, MAX_SIDE);
     let h = ((page.h.min(1e6) * scale).ceil() as u32).clamp(1, MAX_SIDE);
-    render_region(doc, page, w, h, Affine::scale(scale as f64), opts)
+    (w, h, Affine::scale(scale as f64))
+}
+
+fn area_geometry(area: wordcraft_geom::Rect, scale: f32) -> (u32, u32, Affine) {
+    let wordcraft_geom::Rect { x, y, w, h } = area;
+    let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+    let pw = ((w * scale).ceil() as u32).clamp(1, MAX_SIDE);
+    let ph = ((h * scale).ceil() as u32).clamp(1, MAX_SIDE);
+    (pw, ph, Affine::scale(scale as f64) * Affine::translate((-x as f64, -y as f64)))
+}
+
+fn area_to_geometry(area: wordcraft_geom::Rect, w: u32, h: u32) -> (u32, u32, Affine) {
+    let (w, h) = (w.clamp(1, MAX_SIDE), h.clamp(1, MAX_SIDE));
+    let (sx, sy) = (f64::from(w) / f64::from(area.w), f64::from(h) / f64::from(area.h));
+    let fine = |v: f64| v.is_finite() && v > 0.0;
+    let (sx, sy) = if fine(sx) && fine(sy) && area.x.is_finite() && area.y.is_finite() { (sx, sy) } else { (1.0, 1.0) };
+    let (x, y) = if area.x.is_finite() && area.y.is_finite() { (f64::from(area.x), f64::from(area.y)) } else { (0.0, 0.0) };
+    (w, h, Affine::scale_non_uniform(sx, sy) * Affine::translate((-x, -y)))
+}
+
+/// Render a whole page at `scale` pixels per point.
+pub fn render_page(doc: &Document, page: &Page, scale: f32, opts: &RenderOptions) -> Rendered {
+    render_page_with_gen(doc, page, scale, opts).0
+}
+
+/// Like [`render_page`], also returning the internal page-cache generation when cached.
+pub fn render_page_with_gen(doc: &Document, page: &Page, scale: f32, opts: &RenderOptions) -> (Rendered, Option<u64>) {
+    let (w, h, view) = page_geometry(page, scale);
+    render_region_capped_gen(doc, page, w, h, view, opts, wordcraft_geom::MAX_RASTER_PIXELS)
+}
+
+/// Like [`render_page`], returning only a dirty strip when the cached base matches `expected_base_gen`.
+pub fn render_page_patch(doc: &Document, page: &Page, scale: f32, opts: &RenderOptions, expected_base_gen: u64) -> RenderPatch {
+    let (w, h, view) = page_geometry(page, scale);
+    render_region_patch_capped(doc, page, (w, h), view, opts, wordcraft_geom::MAX_RASTER_PIXELS, expected_base_gen)
 }
 
 /// Render a page into a `w`×`h` raster with `view` (page points → pixels).
@@ -324,44 +368,113 @@ pub fn render_region(doc: &Document, page: &Page, w: u32, h: u32, view: Affine, 
 
 /// [`render_region`] with an explicit pixel cap (a small one in tests).
 fn render_region_capped(doc: &Document, page: &Page, w: u32, h: u32, view: Affine, opts: &RenderOptions, max_pixels: u64) -> Rendered {
+    render_region_capped_gen(doc, page, w, h, view, opts, max_pixels).0
+}
+
+fn render_region_capped_gen(
+    doc: &Document,
+    page: &Page,
+    w: u32,
+    h: u32,
+    view: Affine,
+    opts: &RenderOptions,
+    max_pixels: u64,
+) -> (Rendered, Option<u64>) {
     let (w, h) = (w.clamp(1, MAX_SIDE), h.clamp(1, MAX_SIDE));
     let (cw, ch) = wordcraft_geom::fit_pixels(w, h, max_pixels);
     // Over the cap the whole picture is drawn smaller, not cropped.
     let view = if (cw, ch) == (w, h) { view } else { Affine::scale_non_uniform(cw as f64 / w as f64, ch as f64 / h as f64) * view };
     let (w16, h16) = (cw as u16, ch as u16);
-    let outlines = std::cell::RefCell::new(page_cache::GlyphOutlines::default());
-    let pixels = match page_cache::plan(doc, page, (w16, h16), view, opts) {
-        page_cache::RenderPlan::Hit(pixels) => pixels,
+    let mut outlines = page_cache::GlyphOutlines::default();
+    let (pixels, generation) = match page_cache::plan(doc, page, (w16, h16), view, opts) {
+        page_cache::RenderPlan::Hit { pixels, generation } => (pixels, Some(generation)),
         page_cache::RenderPlan::Strip { key, base_gen, stamps, py0, py1 } => {
-            let [_, _, _, d, _, ty] = view.as_coeffs();
-            let strip_h = py1 - py0;
-            let strip_view = Affine::translate((0.0, -f64::from(py0))) * view;
-            let band_y0 = ((f64::from(py0) - ty) / d) as f32;
-            let band_y1 = ((f64::from(py1) - ty) / d) as f32;
-            let layers = page_layers_in_y(doc, page, &opts.display, band_y0, band_y1);
-            let strip = raster_layers_lcd(doc, page, ((w16, strip_h), strip_view), opts, &layers, f64::from(py0), &outlines);
+            let strip = raster_strip(doc, page, (w16, py0, py1), view, opts, &mut outlines);
             match page_cache::apply_strip(&key, base_gen, stamps, py0, py1, &strip) {
-                Ok(pixels) => pixels,
+                Ok((pixels, generation)) => (pixels, Some(generation)),
                 Err(stamps) => {
                     let layers = page_layers(doc, page, &opts.display);
-                    let pixels = raster_layers_lcd(doc, page, ((w16, h16), view), opts, &layers, 0.0, &outlines);
-                    page_cache::store_full(key, stamps, pixels.clone());
-                    pixels
+                    let pixels = raster_layers_lcd(doc, page, ((w16, h16), view), opts, &layers, 0.0, &mut outlines);
+                    let generation = page_cache::store_full(key, stamps, pixels.clone());
+                    (pixels, generation)
                 }
             }
         }
         page_cache::RenderPlan::Full { key, stamps } => {
             let layers = page_layers(doc, page, &opts.display);
-            let pixels = raster_layers_lcd(doc, page, ((w16, h16), view), opts, &layers, 0.0, &outlines);
-            page_cache::store_full(key, stamps, pixels.clone());
-            pixels
+            let pixels = raster_layers_lcd(doc, page, ((w16, h16), view), opts, &layers, 0.0, &mut outlines);
+            let generation = page_cache::store_full(key, stamps, pixels.clone());
+            (pixels, generation)
         }
         page_cache::RenderPlan::Uncached => {
             let layers = page_layers(doc, page, &opts.display);
-            raster_layers_lcd(doc, page, ((w16, h16), view), opts, &layers, 0.0, &outlines)
+            (raster_layers_lcd(doc, page, ((w16, h16), view), opts, &layers, 0.0, &mut outlines), None)
         }
     };
-    Rendered { width: u32::from(w16), height: u32::from(h16), pixels }
+    (Rendered { width: u32::from(w16), height: u32::from(h16), pixels }, generation)
+}
+
+fn render_region_patch_capped(
+    doc: &Document,
+    page: &Page,
+    size: (u32, u32),
+    view: Affine,
+    opts: &RenderOptions,
+    max_pixels: u64,
+    expected_base_gen: u64,
+) -> RenderPatch {
+    let (w, h) = (size.0.clamp(1, MAX_SIDE), size.1.clamp(1, MAX_SIDE));
+    let (cw, ch) = wordcraft_geom::fit_pixels(w, h, max_pixels);
+    let view = if (cw, ch) == (w, h) { view } else { Affine::scale_non_uniform(cw as f64 / w as f64, ch as f64 / h as f64) * view };
+    let (w16, h16) = (cw as u16, ch as u16);
+    let mut outlines = page_cache::GlyphOutlines::default();
+    match page_cache::plan_patch(doc, page, (w16, h16), view, opts, expected_base_gen) {
+        page_cache::PatchPlan::Hit(generation) => RenderPatch::Hit { generation },
+        page_cache::PatchPlan::Strip { key, base_gen, stamps, py0, py1 } => {
+            let strip = raster_strip(doc, page, (w16, py0, py1), view, opts, &mut outlines);
+            match page_cache::apply_strip_in_place(&key, base_gen, stamps, py0, py1, &strip) {
+                Ok(generation) => RenderPatch::Strip {
+                    y: u32::from(py0),
+                    rendered: Rendered { width: u32::from(w16), height: u32::from(py1 - py0), pixels: strip },
+                    generation,
+                },
+                Err(stamps) => {
+                    let layers = page_layers(doc, page, &opts.display);
+                    let pixels = raster_layers_lcd(doc, page, ((w16, h16), view), opts, &layers, 0.0, &mut outlines);
+                    let generation = page_cache::store_full(key, stamps, pixels.clone());
+                    RenderPatch::Full { rendered: Rendered { width: u32::from(w16), height: u32::from(h16), pixels }, generation }
+                }
+            }
+        }
+        page_cache::PatchPlan::Full { key, stamps } => {
+            let layers = page_layers(doc, page, &opts.display);
+            let pixels = raster_layers_lcd(doc, page, ((w16, h16), view), opts, &layers, 0.0, &mut outlines);
+            let generation = page_cache::store_full(key, stamps, pixels.clone());
+            RenderPatch::Full { rendered: Rendered { width: u32::from(w16), height: u32::from(h16), pixels }, generation }
+        }
+        page_cache::PatchPlan::Uncached => {
+            let layers = page_layers(doc, page, &opts.display);
+            let pixels = raster_layers_lcd(doc, page, ((w16, h16), view), opts, &layers, 0.0, &mut outlines);
+            RenderPatch::Full { rendered: Rendered { width: u32::from(w16), height: u32::from(h16), pixels }, generation: None }
+        }
+    }
+}
+
+fn raster_strip(
+    doc: &Document,
+    page: &Page,
+    (w16, py0, py1): (u16, u16, u16),
+    view: Affine,
+    opts: &RenderOptions,
+    outlines: &mut page_cache::GlyphOutlines,
+) -> Vec<u8> {
+    let [_, _, _, d, _, ty] = view.as_coeffs();
+    let strip_h = py1 - py0;
+    let strip_view = Affine::translate((0.0, -f64::from(py0))) * view;
+    let band_y0 = ((f64::from(py0) - ty) / d) as f32;
+    let band_y1 = ((f64::from(py1) - ty) / d) as f32;
+    let layers = page_layers_in_y(doc, page, &opts.display, band_y0, band_y1);
+    raster_layers_lcd(doc, page, ((w16, strip_h), strip_view), opts, &layers, f64::from(py0), outlines)
 }
 
 /// Rasterise prebuilt `layers` in 1 greyscale pass or 3 subpixel-shifted passes when `opts.lcd`
@@ -373,16 +486,41 @@ fn raster_layers_lcd(
     opts: &RenderOptions,
     layers: &[(f32, Vec<Draw>); 2],
     y_offset: f64,
-    outlines: &std::cell::RefCell<page_cache::GlyphOutlines>,
+    outlines: &mut page_cache::GlyphOutlines,
 ) -> Vec<u8> {
     let drew_text = std::cell::Cell::new(false);
-    let mut pixels = raster_layers(doc, page, (size, view), opts, layers, Pass { shift: 0.0, y_offset, drew_text: &drew_text, outlines });
+    let mut pixels = {
+        let cell = std::cell::RefCell::new(std::mem::take(outlines));
+        let p = raster_layers(
+            doc,
+            page,
+            (size, view),
+            opts,
+            layers,
+            Pass { shift: 0.0, y_offset, drew_text: Some(&drew_text), outlines: OutlineStore::Mutable(&cell) },
+        );
+        *outlines = cell.into_inner();
+        p
+    };
     // Subpixel text: the page twice more, its text a third of a pixel to each side, for the
     // channels whose stripes sit there. A page without text is the same all three times.
+    // Pass 0 already populated `outlines` for every glyph in `layers`, so the two shifted passes
+    // share it read-only and run concurrently on native targets.
     if let Some(order) = opts.lcd
         && drew_text.get()
     {
-        let side = |shift: f64| raster_layers(doc, page, (size, view), opts, layers, Pass { shift, y_offset, drew_text: &drew_text, outlines });
+        let frozen: &page_cache::GlyphOutlines = outlines;
+        let side = |shift: f64| {
+            raster_layers(doc, page, (size, view), opts, layers, Pass { shift, y_offset, drew_text: None, outlines: OutlineStore::Frozen(frozen) })
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        let (text_right, text_left) = std::thread::scope(|s| {
+            let left = s.spawn(|| side(-LCD_SHIFT));
+            let right = side(LCD_SHIFT);
+            let left = left.join().unwrap_or_else(|_| side(-LCD_SHIFT));
+            (right, left)
+        });
+        #[cfg(target_arch = "wasm32")]
         let (text_right, text_left) = (side(LCD_SHIFT), side(-LCD_SHIFT));
         let (red, blue) = match order {
             LcdOrder::Rgb => (&text_right, &text_left),
@@ -397,6 +535,35 @@ fn raster_layers_lcd(
 /// middle of the pixel.
 const LCD_SHIFT: f64 = 1.0 / 3.0;
 
+#[derive(Clone, Copy)]
+enum OutlineStore<'a> {
+    Mutable(&'a std::cell::RefCell<page_cache::GlyphOutlines>),
+    Frozen(&'a page_cache::GlyphOutlines),
+}
+
+impl OutlineStore<'_> {
+    fn outline(self, db: &FontDb, face: &wordcraft_fonts::FaceRef, gid: u32) -> Arc<BezPath> {
+        match self {
+            Self::Mutable(c) => c.borrow_mut().outline(db, face, gid),
+            Self::Frozen(c) => c.outline_cached(db, face, gid),
+        }
+    }
+
+    fn hinted_outline(self, db: &FontDb, face: &wordcraft_fonts::FaceRef, gid: u32, ppem: f32) -> Option<Arc<BezPath>> {
+        match self {
+            Self::Mutable(c) => c.borrow_mut().hinted_outline(db, face, gid, ppem),
+            Self::Frozen(c) => c.hinted_outline_cached(db, face, gid, ppem),
+        }
+    }
+
+    fn widened_outline(self, face_id: u32, gid: u32, hint_ppem_bits: u32, d: f64, base: &BezPath) -> Arc<BezPath> {
+        match self {
+            Self::Mutable(c) => c.borrow_mut().widened_outline(face_id, gid, hint_ppem_bits, d, base),
+            Self::Frozen(c) => c.widened_outline_cached(face_id, gid, hint_ppem_bits, d, base),
+        }
+    }
+}
+
 /// One rasterisation of a page among the one or three that make its raster.
 #[derive(Clone, Copy)]
 struct Pass<'a> {
@@ -406,10 +573,10 @@ struct Pass<'a> {
     /// Vertical pixel origin of a strip render in page-raster coordinates (`0.0` for full renders),
     /// kept so half-pixel baseline snapping ties round identically to full-page renders.
     y_offset: f64,
-    /// Set once the pass has drawn text that `shift` moves.
-    drew_text: &'a std::cell::Cell<bool>,
+    /// Set once the pass has drawn text that `shift` moves (`None` during shifted LCD passes).
+    drew_text: Option<&'a std::cell::Cell<bool>>,
     /// Per-render glyph outline cache shared across passes.
-    outlines: &'a std::cell::RefCell<page_cache::GlyphOutlines>,
+    outlines: OutlineStore<'a>,
 }
 
 /// The red of `pixels` from `red` and its blue from `blue`, two rasters of the same size
@@ -955,7 +1122,7 @@ fn draw_glyphs(ctx: &mut RenderContext, fr: &Frame, it: &Draw) {
             continue;
         }
         let pen = view * kurbo::Point::new(gx, gy);
-        let hinted = hint_ppem.and_then(|p| fr.pass.outlines.borrow_mut().hinted_outline(db, face, *gid, p));
+        let hinted = hint_ppem.and_then(|p| fr.pass.outlines.hinted_outline(db, face, *gid, p));
         let hinted_now = hinted.is_some();
         let (o, at) = if let Some(o) = hinted {
             if outline_stroke > 0.0 && !hinted_stroke {
@@ -970,16 +1137,20 @@ fn draw_glyphs(ctx: &mut RenderContext, fr: &Frame, it: &Draw) {
                 ctx.set_stroke(kurbo::Stroke::new(outline_stroke).with_join(kurbo::Join::Miter));
                 hinted_stroke = false;
             }
-            let at = view * Affine::translate((gx, gy)) * skew * Affine::scale(k);
+            let mut coeffs = (view * Affine::translate((gx, gy)) * skew * Affine::scale(k)).as_coeffs();
             // The same baseline for text drawn from the font's own outlines.
-            let lift = if snap && pen.y.is_finite() { (pen.y + fr.pass.y_offset).round() - fr.pass.y_offset - pen.y } else { 0.0 };
-            (fr.pass.outlines.borrow_mut().outline(db, face, *gid), Affine::translate((0.0, lift)) * at)
+            if snap && pen.y.is_finite() {
+                coeffs[5] = (pen.y + fr.pass.y_offset).round() - fr.pass.y_offset;
+            }
+            (fr.pass.outlines.outline(db, face, *gid), Affine::new(coeffs))
         };
         if o.elements().is_empty() {
             continue;
         }
         // This pass's sideways shift, across the screen whichever way the text is turned.
-        fr.pass.drew_text.set(true);
+        if let Some(drew) = fr.pass.drew_text {
+            drew.set(true);
+        }
         ctx.set_transform(Affine::translate((fr.pass.shift, 0.0)) * at);
         // The darkened outline is the glyph: synthetic bold strokes it too. Stroking the font's own
         // outline there would cover the widening (the stroke reaches further than it does) and
@@ -987,7 +1158,7 @@ fn draw_glyphs(ctx: &mut RenderContext, fr: &Frame, it: &Draw) {
         let shape = if darken_px > 0.0 {
             let delta = darken_px / widen_unit(hinted_now, k * px_per_pt, sx);
             let hint_key = if hinted_now { hint_ppem.map_or(0, f32::to_bits) } else { 0 };
-            fr.pass.outlines.borrow_mut().widened_outline(face.id(), *gid, hint_key, delta, &o)
+            fr.pass.outlines.widened_outline(face.id(), *gid, hint_key, delta, &o)
         } else {
             o
         };
@@ -1101,7 +1272,7 @@ fn draw_mark(ctx: &mut RenderContext, fr: &Frame, it: &Draw) {
         face
     };
     let gid = face.glyph_for(*ch);
-    let o = fr.pass.outlines.borrow_mut().outline(FontDb::global(), &face, gid);
+    let o = fr.pass.outlines.outline(FontDb::global(), &face, gid);
     let k = *size as f64 / face.upem.max(1.0);
     // Synthetic italic and bold as for text (see `draw_glyphs`).
     let skew = if synth_italic { Affine::new([1.0, 0.0, -0.21, 1.0, 0.0, 0.0]) } else { Affine::IDENTITY };
@@ -1540,12 +1711,26 @@ pub fn shape_path(kind: ShapeKind, r: kurbo::Rect, corner: Option<u32>) -> BezPa
 
 /// Render the page `area` (points) at `scale` px/pt — for previews and thumbnails.
 pub fn render_area(doc: &Document, page: &Page, area: wordcraft_geom::Rect, scale: f32, opts: &RenderOptions) -> Rendered {
-    let wordcraft_geom::Rect { x, y, w, h } = area;
-    let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
-    let pw = ((w * scale).ceil() as u32).clamp(1, MAX_SIDE);
-    let ph = ((h * scale).ceil() as u32).clamp(1, MAX_SIDE);
-    let view = Affine::scale(scale as f64) * Affine::translate((-x as f64, -y as f64));
-    render_region(doc, page, pw, ph, view, opts)
+    render_area_with_gen(doc, page, area, scale, opts).0
+}
+
+/// Like [`render_area`], also returning the internal page-cache generation when cached.
+pub fn render_area_with_gen(doc: &Document, page: &Page, area: wordcraft_geom::Rect, scale: f32, opts: &RenderOptions) -> (Rendered, Option<u64>) {
+    let (pw, ph, view) = area_geometry(area, scale);
+    render_region_capped_gen(doc, page, pw, ph, view, opts, wordcraft_geom::MAX_RASTER_PIXELS)
+}
+
+/// Like [`render_area`], returning only a dirty strip when the cached base matches `expected_base_gen`.
+pub fn render_area_patch(
+    doc: &Document,
+    page: &Page,
+    area: wordcraft_geom::Rect,
+    scale: f32,
+    opts: &RenderOptions,
+    expected_base_gen: u64,
+) -> RenderPatch {
+    let (pw, ph, view) = area_geometry(area, scale);
+    render_region_patch_capped(doc, page, (pw, ph), view, opts, wordcraft_geom::MAX_RASTER_PIXELS, expected_base_gen)
 }
 
 /// Render the page `area` (points) into exactly `w`×`h` pixels: the area fills the raster, scaled
@@ -1553,12 +1738,33 @@ pub fn render_area(doc: &Document, page: &Page, area: wordcraft_geom::Rect, scal
 /// pixels each way, where [`render_area`]'s single scale gives the next whole pixel up: a picture
 /// one pixel larger than its place on screen is scaled into it, and every glyph resampled.
 pub fn render_area_to(doc: &Document, page: &Page, area: wordcraft_geom::Rect, w: u32, h: u32, opts: &RenderOptions) -> Rendered {
-    let (w, h) = (w.clamp(1, MAX_SIDE), h.clamp(1, MAX_SIDE));
-    let (sx, sy) = (f64::from(w) / f64::from(area.w), f64::from(h) / f64::from(area.h));
-    let fine = |v: f64| v.is_finite() && v > 0.0;
-    let (sx, sy) = if fine(sx) && fine(sy) && area.x.is_finite() && area.y.is_finite() { (sx, sy) } else { (1.0, 1.0) };
-    let (x, y) = if area.x.is_finite() && area.y.is_finite() { (f64::from(area.x), f64::from(area.y)) } else { (0.0, 0.0) };
-    render_region(doc, page, w, h, Affine::scale_non_uniform(sx, sy) * Affine::translate((-x, -y)), opts)
+    render_area_to_with_gen(doc, page, area, w, h, opts).0
+}
+
+/// Like [`render_area_to`], also returning the internal page-cache generation when cached.
+pub fn render_area_to_with_gen(
+    doc: &Document,
+    page: &Page,
+    area: wordcraft_geom::Rect,
+    w: u32,
+    h: u32,
+    opts: &RenderOptions,
+) -> (Rendered, Option<u64>) {
+    let (w, h, view) = area_to_geometry(area, w, h);
+    render_region_capped_gen(doc, page, w, h, view, opts, wordcraft_geom::MAX_RASTER_PIXELS)
+}
+
+/// Like [`render_area_to`], returning only a dirty strip when the cached base matches `expected_base_gen`.
+pub fn render_area_to_patch(
+    doc: &Document,
+    page: &Page,
+    area: wordcraft_geom::Rect,
+    size: (u32, u32),
+    opts: &RenderOptions,
+    expected_base_gen: u64,
+) -> RenderPatch {
+    let (w, h, view) = area_to_geometry(area, size.0, size.1);
+    render_region_patch_capped(doc, page, (w, h), view, opts, wordcraft_geom::MAX_RASTER_PIXELS, expected_base_gen)
 }
 
 /// Draw `items` (page points) alone, on nothing, over the page `area` (points) at `scale` px/pt:
@@ -1578,7 +1784,15 @@ pub fn render_items(doc: &Document, items: &[Draw], area: wordcraft_geom::Rect, 
     let drew_text = std::cell::Cell::new(false);
     let outlines = std::cell::RefCell::new(page_cache::GlyphOutlines::default());
     for it in items {
-        draw(&mut ctx, doc, it, view, &visible, opts, Pass { shift: 0.0, y_offset: 0.0, drew_text: &drew_text, outlines: &outlines });
+        draw(
+            &mut ctx,
+            doc,
+            it,
+            view,
+            &visible,
+            opts,
+            Pass { shift: 0.0, y_offset: 0.0, drew_text: Some(&drew_text), outlines: OutlineStore::Mutable(&outlines) },
+        );
     }
     ctx.flush();
     let mut pixels = vec![0u8; w16 as usize * h16 as usize * 4];

@@ -106,12 +106,15 @@ fn triple_strokes_draw_three_lines() {
     assert_eq!(runs(line(2.0, 10.0, 18.0, 10.0, Stroke::Double), false), 2, "horizontal double");
 }
 
+static PAGE_CACHE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[test]
 fn incremental_dirty_band_matches_fresh_full_render() {
     use super::{LcdOrder, page_cache, render_page};
     use wordcraft_doc::Pos;
     use wordcraft_layout::{LayoutCache, LayoutOptions, layout};
 
+    let _guard = PAGE_CACHE_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let base_text = (0..18).map(|i| format!("Paragraph {i} with enough words to fill a full body line.")).collect::<Vec<_>>().join("\n");
     let cases = [
         RenderOptions::default(),
@@ -132,6 +135,52 @@ fn incremental_dirty_band_matches_fresh_full_render() {
         page_cache::clear();
         let fresh = render_page(&doc, &l2.pages[0], 1.5, &opts);
         assert_eq!((incremental.width, incremental.height), (fresh.width, fresh.height));
-        assert_eq!(incremental.pixels, fresh.pixels, "dirty-band render must match fresh full render bit-for-bit");
+        // Strip rendering shifts y into `0..strip_h`, so vello_cpu's f32 flattener can differ by at
+        // most 1/255 on a widened curve right at a half-coverage edge; every pixel must match within 1.
+        let max_diff = incremental.pixels.iter().zip(&fresh.pixels).map(|(&a, &b)| a.abs_diff(b)).max().unwrap_or(0);
+        assert!(max_diff <= 1, "dirty-band render differed from fresh full render by {max_diff}/255");
     }
+}
+
+#[test]
+fn render_patch_returns_only_dirty_strip_and_guards_generation() {
+    use super::{LcdOrder, RenderPatch, page_cache, render_page, render_page_patch, render_page_with_gen};
+    use wordcraft_doc::Pos;
+    use wordcraft_layout::{LayoutCache, LayoutOptions, layout};
+
+    let _guard = PAGE_CACHE_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let base_text = (0..18).map(|i| format!("Paragraph {i} with enough words to fill a full body line.")).collect::<Vec<_>>().join("\n");
+    let opts = RenderOptions { lcd: Some(LcdOrder::Rgb), baseline_snap: true, ..RenderOptions::default() };
+    page_cache::clear();
+    let mut doc = Document::from_text(&base_text);
+    let mut lcache = LayoutCache::new();
+    let l1 = layout(&doc, &mut lcache, &LayoutOptions::default());
+    let (_, gen1) = render_page_with_gen(&doc, &l1.pages[0], 1.5, &opts);
+    let gen1 = gen1.expect("first full render should populate page cache");
+
+    doc.insert_text(&Pos::body(8, 11), " patch", &Default::default()).unwrap();
+    let l2 = layout(&doc, &mut lcache, &LayoutOptions::default());
+
+    // Wrong generation must never hand back a strip.
+    let mismatch = render_page_patch(&doc, &l2.pages[0], 1.5, &opts, gen1.wrapping_add(999));
+    assert!(matches!(mismatch, RenderPatch::Full { .. }), "mismatched base generation must fall back to Full");
+
+    // Re-prime base at l1, then patch to l2 with the matching generation.
+    page_cache::clear();
+    let (mut base, gen_base) = render_page_with_gen(&doc, &l1.pages[0], 1.5, &opts);
+    let gen_base = gen_base.expect("primed render should cache");
+    let patch = render_page_patch(&doc, &l2.pages[0], 1.5, &opts, gen_base);
+    let RenderPatch::Strip { y, rendered, generation: gen2 } = patch else {
+        panic!("single-paragraph edit with matching generation should return Strip");
+    };
+    assert!(rendered.height < base.height / 2, "strip height {} should be smaller than half page {}", rendered.height, base.height);
+    assert_ne!(gen2, gen_base);
+    let row_bytes = base.width as usize * 4;
+    let start = y as usize * row_bytes;
+    base.pixels[start..start + rendered.pixels.len()].copy_from_slice(&rendered.pixels);
+
+    page_cache::clear();
+    let fresh = render_page(&doc, &l2.pages[0], 1.5, &opts);
+    let max_diff = base.pixels.iter().zip(&fresh.pixels).map(|(&a, &b)| a.abs_diff(b)).max().unwrap_or(0);
+    assert!(max_diff <= 1, "patched strip blitted onto base differed from fresh full render by {max_diff}/255");
 }
